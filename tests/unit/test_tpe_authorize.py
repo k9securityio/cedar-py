@@ -34,7 +34,7 @@ def _doc(doc_id, status):
 class TestPrincipalAndResourcePartiality(unittest.TestCase):
     def test_type_only_resource_produces_a_residual(self):
         result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", POLICIES, "[]", SCHEMA)
-        self.assertIsNone(result.decision)
+        self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.residual_ids, ("policy0",))
 
     def test_concrete_resource_resolves_allow(self):
@@ -64,9 +64,44 @@ class TestPermitForbidStaySeparate(unittest.TestCase):
 
     def test_residual_forbid_blocks_an_otherwise_true_permit(self):
         result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", PERMIT_AND_FORBID, "[]", SCHEMA)
-        self.assertIsNone(result.decision)
+        self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.true_ids, ("policy0",))
         self.assertEqual(result.forbids.residual_ids, ("policy1",))
+
+
+# Twelve residual permits and twelve false ones. Cedar keeps residuals in a
+# HashMap with a per-process random seed, so without sorting their order would
+# vary from run to run. 12 ids also put "policy10" before "policy2".
+MANY_POLICIES = "\n".join(
+    f'permit(principal, action == Action::"view", resource) when {{ resource.status == "s{i}" }};'
+    for i in range(12)
+) + "\n" + "\n".join(
+    'permit(principal, action == Action::"view", resource) when { principal == User::"nobody" };'
+    for _ in range(12)
+)
+
+
+class TestIdOrderIsDeterministic(unittest.TestCase):
+    def test_classification_ids_are_sorted(self):
+        result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", MANY_POLICIES, "[]", SCHEMA)
+        residual = tuple(f"policy{i}" for i in range(12))
+        false = tuple(f"policy{i}" for i in range(12, 24))
+        self.assertEqual(result.permits.residual_ids, tuple(sorted(residual)))
+        self.assertEqual(result.permits.false_ids, tuple(sorted(false)))
+
+    def test_residual_policies_keys_are_sorted(self):
+        result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", MANY_POLICIES, "[]", SCHEMA)
+        keys = list(result.residual_policies)
+        self.assertEqual(keys, sorted(keys))
+        self.assertEqual(len(keys), 12)
+
+    def test_reason_is_sorted(self):
+        policies = "\n".join(
+            'permit(principal, action == Action::"view", resource);' for _ in range(12)
+        )
+        result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", policies, "[]", SCHEMA)
+        self.assertEqual(result.decision, Decision.Allow)
+        self.assertEqual(result.reason, tuple(sorted(f"policy{i}" for i in range(12))))
 
 
 class TestResidualPoliciesAreTypedNodes(unittest.TestCase):
@@ -144,7 +179,7 @@ class TestContextUnknownVersusEmpty(unittest.TestCase):
             'User::"alice"', 'Action::"view"', 'Doc::"d1"',
             CONTEXT_POLICIES, _doc("d1", "active"), CONTEXT_SCHEMA,
         )
-        self.assertIsNone(result.decision)
+        self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.residual_ids, ("policy0",))
 
     def test_explicit_context_resolves(self):
@@ -184,14 +219,14 @@ class TestEntityUidInputForms(unittest.TestCase):
         result = tpe_authorize(
             'User::"alice"', 'Action::"view"', {"type": "Doc"}, POLICIES, "[]", SCHEMA
         )
-        self.assertIsNone(result.decision)
+        self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.residual_ids, ("policy0",))
 
     def test_pst_entity_type_means_an_unknown_id(self):
         result = tpe_authorize(
             'User::"alice"', 'Action::"view"', EntityType("Doc"), POLICIES, "[]", SCHEMA
         )
-        self.assertIsNone(result.decision)
+        self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.residual_ids, ("policy0",))
 
     def test_id_cedar_surface_syntax_rejects_is_accepted_in_dict_form(self):
@@ -234,7 +269,7 @@ class TestReauthorize(unittest.TestCase):
         result = tpe_authorize(
             'User::"alice"', 'Action::"view"', "Doc", POLICIES, "[]", SCHEMA
         )
-        self.assertIsNone(result.decision)
+        self.assertEqual(result.decision, Decision.NoDecision)
 
         allowed = result.reauthorize(
             {"principal": 'User::"alice"', "action": 'Action::"view"', "resource": 'Doc::"d1"'},
@@ -293,7 +328,7 @@ class TestReauthorize(unittest.TestCase):
 
     def test_a_hand_built_result_cannot_reauthorize(self):
         bare = TpeAuthzResult(
-            decision=None, reason=(), permits=TpeClassification((), (), (), ()),
+            decision=Decision.NoDecision, reason=(), permits=TpeClassification((), (), (), ()),
             forbids=TpeClassification((), (), (), ()), residual_policies={},
             residual_policy_set=PolicySet.from_str(""), metrics={},
         )
@@ -320,7 +355,7 @@ class TestPartialEntities(unittest.TestCase):
             'User::"alice"', 'Action::"view"', 'Doc::"d1"',
             POLICIES, PartialEntities.from_json(PARTIAL_ENTITIES), SCHEMA,
         )
-        self.assertIsNone(result.decision)
+        self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.residual_ids, ("policy0",))
 
     def test_the_same_entities_fully_known_resolve(self):
@@ -378,7 +413,7 @@ class TestEntityUidsOnResiduals(unittest.TestCase):
         result = tpe_authorize(
             'User::"alice"', 'Action::"view"', "Doc", self.POLICIES, "[]", self.SCHEMA
         )
-        self.assertIsNone(result.decision)
+        self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(
             entity_uids(result.residual_policies["policy0"]),
             frozenset({
@@ -417,7 +452,7 @@ class TestEntityUidsOnResiduals(unittest.TestCase):
             forbid(principal, action == Action::"view", resource == Doc::"private");
         """
         result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", policies, "[]", SCHEMA)
-        self.assertIsNone(result.decision)
+        self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.true_ids, ("policy0",))
         self.assertEqual(set(result.residual_policies), {"policy1"})
 

@@ -18,7 +18,7 @@ policies = """
 """
 
 result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", policies, "[]", schema)
-assert result.decision is None
+assert result.decision == Decision.NoDecision
 assert result.permits.residual_ids == ("policy0",)
 
 request = {"principal": 'User::"alice"', "action": 'Action::"view"', "resource": 'Doc::"d1"'}
@@ -34,7 +34,7 @@ assert result.reauthorize(request, entities=docs).decision == Decision.Allow
 
 ## Read the result
 
-`decision` is `Decision.Allow` or `Decision.Deny` if Cedar can decide for all consistent completions of the request and entities. `None` means Cedar could not decide. `permits` and `forbids` each group policy ids into `true_ids`, `false_ids`, `error_ids`, and `residual_ids`. An undecided forbid can still override a satisfied permit.
+`decision` is `Decision.Allow` or `Decision.Deny` if Cedar can decide for all consistent completions of the request and entities. `Decision.NoDecision` means Cedar could not decide, as with `is_authorized_partial`. `permits` and `forbids` each group policy ids into `true_ids`, `false_ids`, `error_ids`, and `residual_ids`, sorted by policy id. An undecided forbid can still override a satisfied permit.
 
 `residual_policies` maps only undecided policy ids to `pst.Template` nodes. `pst.entity_uids(result.residual_policies)` finds literal entity references in those nodes, not every entity you may need to load. A `pst.ResidualError` represents a subexpression that will error if evaluated. `PolicySet.from_pst` raises `TypeError` for a tree containing this node.
 

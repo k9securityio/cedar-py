@@ -494,7 +494,7 @@ See the [Policy Syntax Tree Guide](docs/guides/policy-syntax-tree-guide.md) for 
 Use `tpe_authorize` to evaluate policies when you know the resource type but not its id. Here the decision still depends on the document's status.
 
 ```python
-from cedarpy import tpe_authorize
+from cedarpy import Decision, tpe_authorize
 
 schema = """
     entity User;
@@ -508,7 +508,7 @@ policies = """
 
 result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", policies, "[]", schema)
 
-assert result.decision is None
+assert result.decision == Decision.NoDecision
 assert result.permits.residual_ids == ("policy0",)
 ```
 

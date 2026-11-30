@@ -155,10 +155,12 @@ class TpeAuthzResult:
     """The outcome of one ``tpe_authorize`` call.
 
     ``decision`` is ``Decision.Allow`` or ``Decision.Deny`` when the unknowns
-    cannot change the outcome, and ``None`` when they can. ``permits`` and
-    ``forbids`` classify the policy ids of each effect separately.
+    cannot change the outcome, and ``Decision.NoDecision`` when they can, as
+    with ``is_authorized_partial``. ``permits`` and ``forbids`` classify the
+    policy ids of each effect separately. Every id tuple, ``reason``, and the
+    keys of ``residual_policies`` are sorted by policy id.
     """
-    decision: Decision | None
+    decision: Decision
     reason: tuple[str, ...]
     permits: TpeClassification
     forbids: TpeClassification
