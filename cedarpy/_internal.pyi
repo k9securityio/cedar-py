@@ -338,25 +338,21 @@ def tpe_authorize(
     ...
 
 
-def tpe_reauthorize(
-    request: dict,
-    principal: str | dict,
-    action: str | dict,
-    resource: str | dict,
-    policies: str | "PolicySet",
-    entities: str | "Entities" | "PartialEntities",
-    schema: str | "Schema",
-    context: str | None = ...,
-    concrete_entities: str | "Entities" | None = ...,
-    verbose: bool | None = ...,
-) -> str:
-    """Re-run TPE on the partial inputs, then authorize a concrete request.
+class _TpeState:
+    """Parsed inputs retained by ``TpeAuthzResult`` for Cedar's consistency checks."""
 
-    This uses the same experimental Cedar feature as ``tpe_authorize``.
-    Returns the authorization response as JSON text. Raises ``ValueError`` if
-    the concrete request or entities contradict the partial ones.
-    """
-    ...
+    def reauthorize(
+        self,
+        request: dict,
+        concrete_entities: str | Entities | None,
+        verbose: bool,
+    ) -> str:
+        """Return Cedar's concrete authorization response as JSON text.
+
+        An omitted context reuses the original context if known. An explicit
+        context, including an empty one, must agree with the partial request.
+        """
+        ...
 
 
 def validate_policies(policies: str, schema: Union[str, "Schema"], *, release_gil: bool = ...) -> str: ...

@@ -491,10 +491,10 @@ See the [Policy Syntax Tree Guide](docs/guides/policy-syntax-tree-guide.md) for 
 
 ### Type-aware partial evaluation
 
-Use `tpe_authorize` to evaluate policies when you know the resource type but not its id. Here the decision still depends on the document's status.
+Use `is_authorized_tpe` when you know the resource type but not its id. Here the decision still depends on the document's status.
 
 ```python
-from cedarpy import Decision, tpe_authorize
+from cedarpy import Decision, is_authorized_tpe
 
 schema = """
     entity User;
@@ -506,10 +506,14 @@ policies = """
     when { resource.status == "active" };
 """
 
-result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", policies, "[]", schema)
-
+request = {"principal": 'User::"alice"', "action": 'Action::"view"', "resource": {"type": "Doc"}}
+result = is_authorized_tpe(request, policies, [], schema)
 assert result.decision == Decision.NoDecision
 assert result.permits.residual_ids == ("policy0",)
+
+# Once the document is known, check it against the same partial inputs.
+doc = {"uid": {"type": "Doc", "id": "d1"}, "attrs": {"status": "active"}, "parents": []}
+assert result.reauthorize({**request, "resource": doc["uid"]}, entities=[doc]).allowed
 ```
 
 This Cedar feature is experimental. See the [Type-Aware Partial Evaluation Guide](docs/guides/type-aware-partial-evaluation-guide.md) for how to inspect the remaining policies and authorize a concrete request.

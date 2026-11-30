@@ -244,8 +244,8 @@ class ResidualError:
     """A subexpression TPE knows will error if it is ever evaluated.
 
     Cedar has no surface syntax for this, so it only ever appears inside a
-    residual from `tpe_authorize`, never in a parsed policy. `PolicySet.from_pst`
-    raises `TypeError` if the input tree contains this node.
+    residual from `is_authorized_tpe`, never in a parsed policy.
+    `PolicySet.from_pst` raises `TypeError` if the input tree contains this node.
     """
 
 

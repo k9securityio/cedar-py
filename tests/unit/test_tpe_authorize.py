@@ -1,9 +1,9 @@
-"""Unit tests for tpe_authorize."""
+"""Unit tests for is_authorized_tpe and result.reauthorize."""
 import unittest
 
+import cedarpy
 from cedarpy import (
-    Decision, PartialEntities, PolicySet, TpeAuthzResult, TpeClassification,
-    is_authorized, is_authorized_partial, tpe_authorize, tpe_reauthorize,
+    Decision, PartialEntities, PolicySet, is_authorized, is_authorized_partial, is_authorized_tpe,
 )
 from cedarpy.pst import (
     BinaryOp, EntityType, EntityUid, GetAttr, ResidualError, ScopeAny, Template, Var, entity_uids,
@@ -27,27 +27,31 @@ PERMIT_AND_FORBID = """
 """
 
 
+def _request(**fields):
+    return {"principal": 'User::"alice"', "action": 'Action::"view"', "resource": "Doc", **fields}
+
+
 def _doc(doc_id, status):
     return f'[{{"uid": {{"type": "Doc", "id": "{doc_id}"}}, "attrs": {{"status": "{status}"}}, "parents": []}}]'
 
 
 class TestPrincipalAndResourcePartiality(unittest.TestCase):
     def test_type_only_resource_produces_a_residual(self):
-        result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", POLICIES, "[]", SCHEMA)
+        result = is_authorized_tpe(_request(), POLICIES, "[]", SCHEMA)
         self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.residual_ids, ("policy0",))
 
     def test_concrete_resource_resolves_allow(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', 'Doc::"d1"', POLICIES, _doc("d1", "active"), SCHEMA
+        result = is_authorized_tpe(
+            _request(resource='Doc::"d1"'), POLICIES, _doc("d1", "active"), SCHEMA
         )
         self.assertEqual(result.decision, Decision.Allow)
         self.assertEqual(result.permits.true_ids, ("policy0",))
         self.assertEqual(result.residual_policies, {})
 
     def test_concrete_resource_resolves_deny(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', 'Doc::"d1"', POLICIES, _doc("d1", "inactive"), SCHEMA
+        result = is_authorized_tpe(
+            _request(resource='Doc::"d1"'), POLICIES, _doc("d1", "inactive"), SCHEMA
         )
         self.assertEqual(result.decision, Decision.Deny)
         self.assertEqual(result.permits.false_ids, ("policy0",))
@@ -55,15 +59,15 @@ class TestPrincipalAndResourcePartiality(unittest.TestCase):
 
 class TestPermitForbidStaySeparate(unittest.TestCase):
     def test_forbid_true_overrides_permit_true(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', 'Doc::"d1"', PERMIT_AND_FORBID, _doc("d1", "blocked"), SCHEMA
+        result = is_authorized_tpe(
+            _request(resource='Doc::"d1"'), PERMIT_AND_FORBID, _doc("d1", "blocked"), SCHEMA
         )
         self.assertEqual(result.decision, Decision.Deny)
         self.assertEqual(result.permits.true_ids, ("policy0",))
         self.assertEqual(result.forbids.true_ids, ("policy1",))
 
     def test_residual_forbid_blocks_an_otherwise_true_permit(self):
-        result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", PERMIT_AND_FORBID, "[]", SCHEMA)
+        result = is_authorized_tpe(_request(), PERMIT_AND_FORBID, "[]", SCHEMA)
         self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.true_ids, ("policy0",))
         self.assertEqual(result.forbids.residual_ids, ("policy1",))
@@ -83,14 +87,14 @@ MANY_POLICIES = "\n".join(
 
 class TestIdOrderIsDeterministic(unittest.TestCase):
     def test_classification_ids_are_sorted(self):
-        result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", MANY_POLICIES, "[]", SCHEMA)
+        result = is_authorized_tpe(_request(), MANY_POLICIES, "[]", SCHEMA)
         residual = tuple(f"policy{i}" for i in range(12))
         false = tuple(f"policy{i}" for i in range(12, 24))
         self.assertEqual(result.permits.residual_ids, tuple(sorted(residual)))
         self.assertEqual(result.permits.false_ids, tuple(sorted(false)))
 
     def test_residual_policies_keys_are_sorted(self):
-        result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", MANY_POLICIES, "[]", SCHEMA)
+        result = is_authorized_tpe(_request(), MANY_POLICIES, "[]", SCHEMA)
         keys = list(result.residual_policies)
         self.assertEqual(keys, sorted(keys))
         self.assertEqual(len(keys), 12)
@@ -99,14 +103,14 @@ class TestIdOrderIsDeterministic(unittest.TestCase):
         policies = "\n".join(
             'permit(principal, action == Action::"view", resource);' for _ in range(12)
         )
-        result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", policies, "[]", SCHEMA)
+        result = is_authorized_tpe(_request(), policies, "[]", SCHEMA)
         self.assertEqual(result.decision, Decision.Allow)
         self.assertEqual(result.reason, tuple(sorted(f"policy{i}" for i in range(12))))
 
 
 class TestResidualPoliciesAreTypedNodes(unittest.TestCase):
     def test_residual_is_a_template_matching_the_expression(self):
-        result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", POLICIES, "[]", SCHEMA)
+        result = is_authorized_tpe(_request(), POLICIES, "[]", SCHEMA)
         residual = result.residual_policies["policy0"]
         self.assertIsInstance(residual, Template)
         match residual.clauses[0].expr:
@@ -117,8 +121,8 @@ class TestResidualPoliciesAreTypedNodes(unittest.TestCase):
         self.assertTrue(matched)
 
     def test_trivial_residuals_are_not_repeated(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', 'Doc::"d1"', POLICIES, _doc("d1", "active"), SCHEMA
+        result = is_authorized_tpe(
+            _request(resource='Doc::"d1"'), POLICIES, _doc("d1", "active"), SCHEMA
         )
         self.assertEqual(result.residual_policies, {})
 
@@ -135,23 +139,34 @@ class TestIsAuthorizedPartialIsUnaffected(unittest.TestCase):
 class TestErrorHandling(unittest.TestCase):
     def test_missing_schema_raises(self):
         with self.assertRaises(ValueError):
-            tpe_authorize('User::"alice"', 'Action::"view"', "Doc", POLICIES, "[]", "")
+            is_authorized_tpe(_request(), POLICIES, "[]", "")
 
     def test_unparseable_principal_raises(self):
         with self.assertRaises(ValueError):
-            tpe_authorize("not valid::", 'Action::"view"', "Doc", POLICIES, "[]", SCHEMA)
+            is_authorized_tpe(_request(principal="not valid::"), POLICIES, "[]", SCHEMA)
 
     def test_bare_type_action_raises(self):
         with self.assertRaises(ValueError):
-            tpe_authorize('User::"alice"', "Action", "Doc", POLICIES, "[]", SCHEMA)
+            is_authorized_tpe(_request(action="Action"), POLICIES, "[]", SCHEMA)
 
     def test_unparseable_policies_raises(self):
         with self.assertRaises(ValueError):
-            tpe_authorize('User::"alice"', 'Action::"view"', "Doc", "not cedar", "[]", SCHEMA)
+            is_authorized_tpe(_request(), "not cedar", "[]", SCHEMA)
 
     def test_unparseable_entities_raises(self):
         with self.assertRaises(ValueError):
-            tpe_authorize('User::"alice"', 'Action::"view"', "Doc", POLICIES, "not json", SCHEMA)
+            is_authorized_tpe(_request(), POLICIES, "not json", SCHEMA)
+
+    def test_required_request_fields_cannot_be_omitted_or_none(self):
+        for field in ("principal", "action", "resource"):
+            for present in (False, True):
+                request = _request()
+                if present:
+                    request[field] = None
+                else:
+                    del request[field]
+                with self.subTest(field=field, present=present), self.assertRaisesRegex(ValueError, field):
+                    is_authorized_tpe(request, POLICIES, "[]", SCHEMA)
 
 
 CONTEXT_SCHEMA = """
@@ -171,27 +186,25 @@ CONTEXT_POLICIES = """
 
 
 class TestContextUnknownVersusEmpty(unittest.TestCase):
-    """`context=None` means unknown, matching PartialRequest and
-    is_authorized_partial. A known-empty context is `{}`."""
+    """An omitted context is unknown; an explicit empty dict is known."""
 
     def test_omitted_context_is_unknown_and_stays_residual(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', 'Doc::"d1"',
-            CONTEXT_POLICIES, _doc("d1", "active"), CONTEXT_SCHEMA,
+        result = is_authorized_tpe(
+            _request(resource='Doc::"d1"'), CONTEXT_POLICIES, _doc("d1", "active"), CONTEXT_SCHEMA,
         )
         self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.residual_ids, ("policy0",))
 
     def test_explicit_context_resolves(self):
-        allowed = tpe_authorize(
-            'User::"alice"', 'Action::"view"', 'Doc::"d1"',
-            CONTEXT_POLICIES, _doc("d1", "active"), CONTEXT_SCHEMA, context={"mfa": True},
+        allowed = is_authorized_tpe(
+            _request(resource='Doc::"d1"', context={"mfa": True}),
+            CONTEXT_POLICIES, _doc("d1", "active"), CONTEXT_SCHEMA,
         )
         self.assertEqual(allowed.decision, Decision.Allow)
 
-        denied = tpe_authorize(
-            'User::"alice"', 'Action::"view"', 'Doc::"d1"',
-            CONTEXT_POLICIES, _doc("d1", "active"), CONTEXT_SCHEMA, context={"mfa": False},
+        denied = is_authorized_tpe(
+            _request(resource='Doc::"d1"', context={"mfa": False}),
+            CONTEXT_POLICIES, _doc("d1", "active"), CONTEXT_SCHEMA,
         )
         self.assertEqual(denied.decision, Decision.Deny)
 
@@ -199,46 +212,110 @@ class TestContextUnknownVersusEmpty(unittest.TestCase):
         # {} is a known context, so a policy reading a required attribute of it
         # is an error rather than a residual.
         with self.assertRaises(ValueError):
-            tpe_authorize(
-                'User::"alice"', 'Action::"view"', 'Doc::"d1"',
-                CONTEXT_POLICIES, _doc("d1", "active"), CONTEXT_SCHEMA, context={},
+            is_authorized_tpe(
+                _request(resource='Doc::"d1"', context={}),
+                CONTEXT_POLICIES, _doc("d1", "active"), CONTEXT_SCHEMA,
             )
+
+
+DEVICE_SCHEMA = """
+    entity User;
+    entity Doc;
+    action "view" appliesTo {
+        principal: [User], resource: [Doc], context: { device?: { trusted: Bool } }
+    };
+"""
+
+DEVICE_POLICY = """
+    permit(principal, action, resource == Doc::"d1")
+    when { context has device && context.device.trusted };
+"""
+
+
+class TestReauthorizeContext(unittest.TestCase):
+    def test_omitted_context_inherits_the_original_nested_value(self):
+        partial = _request(context={"device": {"trusted": True}})
+        result = is_authorized_tpe(partial, DEVICE_POLICY, [], DEVICE_SCHEMA)
+        self.assertEqual(result.decision, Decision.NoDecision)
+        partial["context"]["device"]["trusted"] = False
+
+        concrete = _request(resource='Doc::"d1"')
+        self.assertEqual(result.reauthorize(concrete).decision, Decision.Allow)
+        self.assertNotIn("context", concrete)
+
+        concrete["context"] = {"device": {"trusted": True}}
+        self.assertEqual(result.reauthorize(concrete).decision, Decision.Allow)
+        self.assertEqual(concrete["context"], {"device": {"trusted": True}})
+
+    def test_explicit_empty_or_changed_context_cannot_override_known_context(self):
+        result = is_authorized_tpe(
+            _request(context={"device": {"trusted": True}}), DEVICE_POLICY, [], DEVICE_SCHEMA,
+        )
+        # Both contexts are schema-valid, so rejection must be for a contradiction.
+        for context in ({}, {"device": {"trusted": False}}):
+            with self.subTest(context=context), self.assertRaises(ValueError):
+                result.reauthorize(_request(resource='Doc::"d1"', context=context))
+
+    def test_known_empty_context_cannot_gain_a_field(self):
+        concrete = _request(resource='Doc::"d1"')
+        result = is_authorized_tpe({**concrete, "context": {}}, DEVICE_POLICY, [], DEVICE_SCHEMA)
+        self.assertEqual(result.decision, Decision.Deny)
+        self.assertEqual(result.permits.false_ids, ("policy0",))
+        self.assertEqual(result.reauthorize(concrete).decision, Decision.Deny)
+        self.assertEqual(result.reauthorize({**concrete, "context": {}}).decision, Decision.Deny)
+        with self.assertRaises(ValueError):
+            result.reauthorize({**concrete, "context": {"device": {"trusted": True}}})
+
+    def test_unknown_context_can_be_bound_independently_on_each_call(self):
+        concrete = _request(resource='Doc::"d1"')
+        result = is_authorized_tpe(concrete, DEVICE_POLICY, [], DEVICE_SCHEMA)
+        self.assertEqual(result.decision, Decision.NoDecision)
+        self.assertEqual(result.permits.residual_ids, ("policy0",))
+        for fields, decision in (
+            ({"context": {"device": {"trusted": True}}}, Decision.Allow),
+            ({"context": {}}, Decision.Deny),
+            ({}, Decision.Deny),
+        ):
+            with self.subTest(fields=fields):
+                response = result.reauthorize({**concrete, **fields})
+                self.assertEqual(response.decision, decision)
+                self.assertEqual(response.diagnostics.errors, [])
 
 
 class TestEntityUidInputForms(unittest.TestCase):
     def test_dict_form_for_a_concrete_entity(self):
-        result = tpe_authorize(
-            {"type": "User", "id": "alice"},
-            {"type": "Action", "id": "view"},
-            {"type": "Doc", "id": "d1"},
+        result = is_authorized_tpe(
+            {"principal": {"type": "User", "id": "alice"},
+             "action": {"type": "Action", "id": "view"},
+             "resource": {"type": "Doc", "id": "d1"}},
             POLICIES, _doc("d1", "active"), SCHEMA,
         )
         self.assertEqual(result.decision, Decision.Allow)
 
     def test_dict_without_id_means_an_unknown_id(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', {"type": "Doc"}, POLICIES, "[]", SCHEMA
+        result = is_authorized_tpe(
+            _request(resource={"type": "Doc"}), POLICIES, "[]", SCHEMA
         )
         self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.residual_ids, ("policy0",))
 
     def test_pst_entity_type_means_an_unknown_id(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', EntityType("Doc"), POLICIES, "[]", SCHEMA
+        result = is_authorized_tpe(
+            _request(resource=EntityType("Doc")), POLICIES, "[]", SCHEMA
         )
         self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.residual_ids, ("policy0",))
 
     def test_id_cedar_surface_syntax_rejects_is_accepted_in_dict_form(self):
-        result = tpe_authorize(
-            {"type": "User", "id": "alice\nbob"},
-            'Action::"view"', 'Doc::"d1"', POLICIES, _doc("d1", "active"), SCHEMA,
+        result = is_authorized_tpe(
+            _request(principal={"type": "User", "id": "alice\nbob"}, resource='Doc::"d1"'),
+            POLICIES, _doc("d1", "active"), SCHEMA,
         )
         self.assertEqual(result.decision, Decision.Allow)
 
     def test_unusable_euid_input_type_raises(self):
         with self.assertRaises(TypeError):
-            tpe_authorize(42, 'Action::"view"', "Doc", POLICIES, "[]", SCHEMA)
+            is_authorized_tpe(_request(principal=42), POLICIES, "[]", SCHEMA)
 
 
 COUNTER_SCHEMA = """
@@ -283,7 +360,9 @@ class TestErroringResiduals(unittest.TestCase):
     """
 
     def _residual(self):
-        return tpe_authorize("User", 'Action::"view"', 'Doc::"d1"', ERROR_ON_THE_RIGHT, COUNTER_DOC, COUNTER_SCHEMA)
+        return is_authorized_tpe(
+            _request(principal="User", resource='Doc::"d1"'), ERROR_ON_THE_RIGHT, COUNTER_DOC, COUNTER_SCHEMA
+        )
 
     def test_an_error_on_the_right_leaves_a_residual(self):
         result = self._residual()
@@ -301,7 +380,9 @@ class TestErroringResiduals(unittest.TestCase):
         self.assertTrue(matched, expr)
 
     def test_an_error_on_the_left_errors_the_whole_policy(self):
-        result = tpe_authorize("User", 'Action::"view"', 'Doc::"d1"', ERROR_ON_THE_LEFT, COUNTER_DOC, COUNTER_SCHEMA)
+        result = is_authorized_tpe(
+            _request(principal="User", resource='Doc::"d1"'), ERROR_ON_THE_LEFT, COUNTER_DOC, COUNTER_SCHEMA
+        )
         self.assertEqual(result.decision, Decision.Deny)
         self.assertEqual(result.permits.error_ids, ("policy0",))
         self.assertEqual(result.residual_policies, {})
@@ -346,9 +427,7 @@ class TestErroringResiduals(unittest.TestCase):
 
 class TestResidualPolicySetHandle(unittest.TestCase):
     def test_residuals_come_back_as_a_reusable_policy_set(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', "Doc", POLICIES, "[]", SCHEMA
-        )
+        result = is_authorized_tpe(_request(), POLICIES, "[]", SCHEMA)
         self.assertIsInstance(result.residual_policy_set, PolicySet)
         self.assertEqual(len(result.residual_policy_set), 1)
 
@@ -363,15 +442,13 @@ class TestResidualPolicySetHandle(unittest.TestCase):
 class TestReauthorize(unittest.TestCase):
     def test_reauthorize_keeps_the_principal_from_the_original_call(self):
         principal = {"type": "User", "id": "alice"}
-        result = tpe_authorize(principal, 'Action::"view"', "Doc", POLICIES, "[]", SCHEMA)
+        result = is_authorized_tpe(_request(principal=principal), POLICIES, "[]", SCHEMA)
         principal["id"] = "bob"
         with self.assertRaises(ValueError):
             result.reauthorize({"principal": principal, "action": 'Action::"view"', "resource": 'Doc::"d1"'})
 
     def test_binding_the_unknown_reaches_a_decision(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', "Doc", POLICIES, "[]", SCHEMA
-        )
+        result = is_authorized_tpe(_request(), POLICIES, "[]", SCHEMA)
         self.assertEqual(result.decision, Decision.NoDecision)
 
         allowed = result.reauthorize(
@@ -388,30 +465,38 @@ class TestReauthorize(unittest.TestCase):
         self.assertEqual(denied.decision, Decision.Deny)
 
     def test_reauthorize_reuses_the_entities_tpe_ran_with(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', "Doc", POLICIES, _doc("d1", "active"), SCHEMA
-        )
-        allowed = result.reauthorize(
-            {"principal": 'User::"alice"', "action": 'Action::"view"', "resource": 'Doc::"d1"'}
-        )
+        result = is_authorized_tpe(_request(), POLICIES, _doc("d1", "active"), SCHEMA)
+        allowed = result.reauthorize(_request(resource='Doc::"d1"'))
+        self.assertEqual(allowed.decision, Decision.Allow)
+
+    def test_mutating_the_original_entities_does_not_change_reauthorization(self):
+        entities = [{"uid": {"type": "Doc", "id": "d1"}, "attrs": {"status": "active"}, "parents": []}]
+        result = is_authorized_tpe(_request(), POLICIES, entities, SCHEMA)
+        entities[0]["attrs"]["status"] = "inactive"
+        allowed = result.reauthorize(_request(resource='Doc::"d1"'))
         self.assertEqual(allowed.decision, Decision.Allow)
 
     def test_a_request_contradicting_the_partial_request_raises(self):
         # TPE was told the principal is User::"alice"; reauthorizing as someone
         # else is not a decision the partial evaluation sanctioned.
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', "Doc", POLICIES, "[]", SCHEMA
-        )
+        result = is_authorized_tpe(_request(), POLICIES, "[]", SCHEMA)
         with self.assertRaises(ValueError):
             result.reauthorize(
                 {"principal": 'User::"bob"', "action": 'Action::"view"', "resource": 'Doc::"d1"'},
                 entities=_doc("d1", "active"),
             )
 
+    def test_reauthorize_requires_all_three_concrete_uids(self):
+        concrete = _request(resource='Doc::"d1"')
+        result = is_authorized_tpe(concrete, POLICIES, _doc("d1", "active"), SCHEMA)
+        for field in ("principal", "action", "resource"):
+            request = concrete.copy()
+            del request[field]
+            with self.subTest(field=field), self.assertRaisesRegex((KeyError, ValueError), field):
+                result.reauthorize(request)
+
     def test_reauthorize_carries_the_correlation_id(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', "Doc", POLICIES, "[]", SCHEMA
-        )
+        result = is_authorized_tpe(_request(), POLICIES, "[]", SCHEMA)
         decided = result.reauthorize(
             {
                 "principal": 'User::"alice"', "action": 'Action::"view"',
@@ -421,22 +506,10 @@ class TestReauthorize(unittest.TestCase):
         )
         self.assertEqual(decided.correlation_id, "req-42")
 
-    def test_free_function_takes_the_inputs_explicitly(self):
-        decided = tpe_reauthorize(
-            request={"principal": 'User::"alice"', "action": 'Action::"view"', "resource": 'Doc::"d1"'},
-            principal='User::"alice"', action='Action::"view"', resource="Doc",
-            policies=POLICIES, entities=_doc("d1", "active"), schema=SCHEMA,
-        )
-        self.assertEqual(decided.decision, Decision.Allow)
-
-    def test_a_hand_built_result_cannot_reauthorize(self):
-        bare = TpeAuthzResult(
-            decision=Decision.NoDecision, reason=(), permits=TpeClassification((), (), (), ()),
-            forbids=TpeClassification((), (), (), ()), residual_policies={},
-            residual_policy_set=PolicySet.from_str(""), metrics={},
-        )
-        with self.assertRaises(ValueError):
-            bare.reauthorize({"principal": 'User::"alice"', "action": 'Action::"view"', "resource": 'Doc::"d1"'})
+    def test_old_free_functions_are_not_public(self):
+        for name in ("tpe_authorize", "tpe_reauthorize"):
+            with self.subTest(name=name):
+                self.assertFalse(hasattr(cedarpy, name))
 
 
 PARTIAL_ENTITIES = [
@@ -451,19 +524,19 @@ class TestPartialEntities(unittest.TestCase):
             _partial_entities_json = "[]"
 
         with self.assertRaises(TypeError):
-            tpe_authorize('User::"alice"', 'Action::"view"', "Doc", POLICIES, Lookalike(), SCHEMA)
+            is_authorized_tpe(_request(), POLICIES, Lookalike(), SCHEMA)
 
     def test_unknown_entity_attributes_stay_residual(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', 'Doc::"d1"',
+        result = is_authorized_tpe(
+            _request(resource='Doc::"d1"'),
             POLICIES, PartialEntities.from_json(PARTIAL_ENTITIES), SCHEMA,
         )
         self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.residual_ids, ("policy0",))
 
     def test_the_same_entities_fully_known_resolve(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', 'Doc::"d1"',
+        result = is_authorized_tpe(
+            _request(resource='Doc::"d1"'),
             POLICIES, PartialEntities.from_json(
                 [{"uid": {"type": "Doc", "id": "d1"}, "attrs": {"status": "active"}, "parents": []}]
             ), SCHEMA,
@@ -471,8 +544,8 @@ class TestPartialEntities(unittest.TestCase):
         self.assertEqual(result.decision, Decision.Allow)
 
     def test_reauthorizing_a_partial_document_requires_concrete_entities(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', 'Doc::"d1"',
+        result = is_authorized_tpe(
+            _request(resource='Doc::"d1"'),
             POLICIES, PartialEntities.from_json(PARTIAL_ENTITIES), SCHEMA,
         )
         request = {"principal": 'User::"alice"', "action": 'Action::"view"', "resource": 'Doc::"d1"'}
@@ -502,9 +575,8 @@ class TestPartialEntities(unittest.TestCase):
 
     def test_malformed_partial_entities_raise(self):
         with self.assertRaises(ValueError):
-            tpe_authorize(
-                'User::"alice"', 'Action::"view"', 'Doc::"d1"',
-                POLICIES, PartialEntities.from_json("not json"), SCHEMA,
+            is_authorized_tpe(
+                _request(resource='Doc::"d1"'), POLICIES, PartialEntities.from_json("not json"), SCHEMA,
             )
 
 
@@ -527,9 +599,7 @@ class TestEntityUidsOnResiduals(unittest.TestCase):
     """
 
     def test_a_residual_names_the_entities_still_to_be_loaded(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', "Doc", self.POLICIES, "[]", self.SCHEMA
-        )
+        result = is_authorized_tpe(_request(), self.POLICIES, "[]", self.SCHEMA)
         self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(
             entity_uids(result.residual_policies["policy0"]),
@@ -541,9 +611,7 @@ class TestEntityUidsOnResiduals(unittest.TestCase):
         )
 
     def test_the_whole_residual_mapping_can_be_walked_at_once(self):
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', "Doc", self.POLICIES, "[]", self.SCHEMA
-        )
+        result = is_authorized_tpe(_request(), self.POLICIES, "[]", self.SCHEMA)
         self.assertEqual(
             entity_uids(result.residual_policies),
             entity_uids(result.residual_policies["policy0"]),
@@ -555,9 +623,7 @@ class TestEntityUidsOnResiduals(unittest.TestCase):
         Walking it would silently find nothing, so it raises instead. Convert
         it with `to_pst()` first, or use `residual_policies`.
         """
-        result = tpe_authorize(
-            'User::"alice"', 'Action::"view"', "Doc", self.POLICIES, "[]", self.SCHEMA
-        )
+        result = is_authorized_tpe(_request(), self.POLICIES, "[]", self.SCHEMA)
         with self.assertRaises(TypeError):
             entity_uids(result.residual_policy_set)
         self.assertIsInstance(entity_uids(result.residual_policy_set.to_pst()), frozenset)
@@ -568,7 +634,7 @@ class TestEntityUidsOnResiduals(unittest.TestCase):
             permit(principal == User::"alice", action == Action::"view", resource);
             forbid(principal, action == Action::"view", resource == Doc::"private");
         """
-        result = tpe_authorize('User::"alice"', 'Action::"view"', "Doc", policies, "[]", SCHEMA)
+        result = is_authorized_tpe(_request(), policies, "[]", SCHEMA)
         self.assertEqual(result.decision, Decision.NoDecision)
         self.assertEqual(result.permits.true_ids, ("policy0",))
         self.assertEqual(set(result.residual_policies), {"policy1"})

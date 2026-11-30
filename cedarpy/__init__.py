@@ -1,6 +1,6 @@
 import json
-from copy import copy, deepcopy
-from dataclasses import dataclass, field, replace
+from copy import copy
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Union, List, Optional, Any, Mapping
 
@@ -114,7 +114,7 @@ class PartialEntities:
     ``attrs``, ``parents``, and ``tags`` must be wholly present or wholly
     absent per entity, and a parent entity cannot itself have unknown parents.
 
-    Pass the result as ``tpe_authorize(..., entities=PartialEntities.from_json(...))``.
+    Pass the result as ``is_authorized_tpe(..., entities=PartialEntities.from_json(...))``.
     """
     _partial_entities_json: str
 
@@ -122,13 +122,13 @@ class PartialEntities:
     def from_json(entities: str | list[dict]) -> "PartialEntities":
         """Build from a partial entity document: JSON text, or a list of entity dicts.
 
-        The JSON text is parsed later, when ``tpe_authorize`` runs, so
+        The JSON text is parsed later, when ``is_authorized_tpe`` runs, so
         malformed text raises ``ValueError`` there.
 
         :raises TypeError: if ``entities`` is neither ``str`` nor ``list``. A
             partial entity document is a list, so a single entity dict or
             any other mapping is rejected here rather than inside
-            ``tpe_authorize``, where Cedar would reject it with a JSON error.
+            ``is_authorized_tpe``, where Cedar would reject it with a JSON error.
         """
         if isinstance(entities, str):
             return PartialEntities(entities)
@@ -138,21 +138,6 @@ class PartialEntities:
             "a partial entity document is JSON text or a list of entity dicts, "
             f"not {type(entities).__name__}; wrap a single entity in a list"
         )
-
-
-@dataclass(frozen=True)
-class _TpeInputs:
-    """The inputs one ``tpe_authorize`` call ran with.
-
-    ``TpeAuthzResult.reauthorize`` reads them, so a caller does not have to
-    pass them again."""
-    principal: str | dict | pst.EntityType
-    action: str | dict
-    resource: str | dict | pst.EntityType
-    policies: str | PolicySet
-    entities: str | list[dict] | Entities | PartialEntities
-    schema: str | dict | Schema
-    context: dict | None
 
 
 @dataclass(frozen=True)
@@ -166,7 +151,7 @@ class TpeClassification:
 
 @dataclass(frozen=True)
 class TpeAuthzResult:
-    """The outcome of one ``tpe_authorize`` call.
+    """The outcome of one ``is_authorized_tpe`` call.
 
     ``decision`` is ``Decision.Allow`` or ``Decision.Deny`` when the unknowns
     cannot change the outcome, and ``Decision.NoDecision`` when they can, as
@@ -190,7 +175,7 @@ class TpeAuthzResult:
     are reduced and have unconstrained scopes. Passing this handle directly to
     ``is_authorized`` skips the consistency checks that ``reauthorize`` performs."""
     metrics: Mapping[str, int]
-    _request_inputs: _TpeInputs | None = field(default=None, repr=False, compare=False)
+    _state: "_internal._TpeState" = field(repr=False, compare=False)
 
     def reauthorize(self,
                     request: dict,
@@ -199,30 +184,23 @@ class TpeAuthzResult:
         """Re-run TPE with the saved partial inputs, then authorize a concrete request.
 
         :param request: A concrete request in the form ``is_authorized`` accepts.
+            Omitting context reuses the initial context if known. An explicit
+            empty context is checked as supplied.
         :param entities: Concrete entities. Defaults to the original entities
             unless they were ``PartialEntities``, in which case this is required.
         :raises ValueError: if the concrete inputs contradict the partial ones.
         :returns: An ``AuthzResult``.
         """
-        if self._request_inputs is None:
-            raise ValueError(
-                "this TpeAuthzResult was not produced by tpe_authorize, so it does not "
-                "carry the inputs to reauthorize against; call tpe_reauthorize(...) with "
-                "them explicitly"
-            )
-        i = self._request_inputs
-        return tpe_reauthorize(
-            request=request,
-            principal=i.principal,
-            action=i.action,
-            resource=i.resource,
-            policies=i.policies,
-            entities=i.entities,
-            schema=i.schema,
-            context=i.context,
-            concrete_entities=entities,
-            verbose=verbose,
+        concrete = request.copy()
+        context = concrete.get("context")
+        if isinstance(context, dict):
+            concrete["context"] = json.dumps(context)
+        elif context is None:
+            concrete.pop("context", None)
+        response = self._state.reauthorize(
+            concrete, None if entities is None else _internal_entities(entities), verbose
         )
+        return AuthzResult(json.loads(response))
 
 
 class _DiagnosticsBase:
@@ -666,7 +644,6 @@ def is_authorized_partial(request: dict,
 
 
 _TpeEntities = str | list[dict] | Entities | PartialEntities
-_TpePartialEuid = str | dict | pst.EntityType
 
 
 def _normalize_tpe_euid(value: str | dict | pst.EntityType) -> str | dict:
@@ -702,100 +679,46 @@ def _normalize_tpe_entities(entities: _TpeEntities) -> str | _internal.Entities 
     return _internal_entities(entities)
 
 
-def tpe_authorize(principal: _TpePartialEuid,
-                  action: str | dict,
-                  resource: _TpePartialEuid,
-                  policies: str | PolicySet,
-                  entities: _TpeEntities,
-                  schema: str | dict | Schema,
-                  context: dict | None = None,
-                  verbose: bool = False) -> TpeAuthzResult:
+def is_authorized_tpe(request: dict,
+                      policies: str | PolicySet,
+                      entities: _TpeEntities,
+                      schema: str | dict | Schema,
+                      verbose: bool = False) -> TpeAuthzResult:
     """Evaluate a request whose principal or resource is known only by type.
 
     Experimental: Cedar's ``tpe`` feature is outside its semver guarantee and
     may change in any release, including minor releases.
 
-    :param principal: A concrete uid (Cedar string or dict with ``type`` and
-        ``id``), or a type (bare string, ``pst.EntityType``, or dict with only ``type``).
-    :param action: A concrete uid.
-    :param resource: Same forms as ``principal``.
+    :param request: Requires ``principal``, ``action`` and ``resource``. The
+        action must be a concrete uid. Principal and resource can each be a
+        concrete uid or just a type (bare name, ``pst.EntityType``, or a dict
+        containing only ``type``). Omit ``context`` if it is unknown. Pass
+        ``{}`` if it is known and empty.
     :param policies: Policy text or a ``PolicySet`` handle.
     :param entities: Concrete entities as JSON text, a list, or an ``Entities``
         handle. Use ``PartialEntities`` for unknown attributes, parents, or tags.
     :param schema: Required schema as text, JSON dict, or a ``Schema`` handle.
-    :param context: ``None`` means unknown; ``{}`` means known and empty.
     :param verbose: Enable verbose logging.
-    :raises ValueError: on input Cedar cannot resolve.
+    :raises ValueError: if a required field is missing, any policy fails
+        schema validation, or Cedar cannot resolve the inputs.
     :returns: A ``TpeAuthzResult`` with typed residuals for undecided policies.
+        Unlike concrete authorization, TPE treats a missing entity as unknown.
+        Even concrete ids can therefore produce ``Decision.NoDecision``.
     """
-    # Reauthorization must use this call's inputs, even if the caller later
-    # changes a uid, a nested context value, or an entity document.
-    principal = principal.copy() if isinstance(principal, dict) else principal
-    resource = resource.copy() if isinstance(resource, dict) else resource
-    action = action.copy() if isinstance(action, dict) else action
-    entities = json.dumps(entities) if isinstance(entities, list) else entities
-    schema = _internal_schema_required(schema)
-    context = deepcopy(context)
-    result = _internal.tpe_authorize(
-        _normalize_tpe_euid(principal),
-        _normalize_tpe_euid(action),
-        _normalize_tpe_euid(resource),
-        policies,
-        _normalize_tpe_entities(entities),
-        schema,
-        None if context is None else json.dumps(context),
-        verbose,
-    )
-    return replace(result, _request_inputs=_TpeInputs(
-        principal=principal, action=action, resource=resource, policies=policies,
-        entities=entities, schema=schema, context=context,
-    ))
-
-
-def tpe_reauthorize(request: dict,
-                    principal: _TpePartialEuid,
-                    action: str | dict,
-                    resource: _TpePartialEuid,
-                    policies: str | PolicySet,
-                    entities: _TpeEntities,
-                    schema: str | dict | Schema,
-                    context: dict | None = None,
-                    concrete_entities: str | list[dict] | Entities | None = None,
-                    verbose: bool = False) -> AuthzResult:
-    """Re-run TPE on the supplied partial inputs, then authorize a concrete request.
-
-    Pass the original ``tpe_authorize`` arguments from ``principal`` through
-    ``context``. Cedar checks the concrete inputs against the partial ones
-    before evaluating the reduced policies.
-
-    :param request: A concrete request in the form ``is_authorized`` accepts.
-    :param concrete_entities: Defaults to ``entities`` if concrete. Required
-        when ``entities`` is a ``PartialEntities`` document.
-    :raises ValueError: on inconsistent or unresolvable input.
-    :returns: An ``AuthzResult``.
-    """
-    request_local = request
-    if "context" in request_local:
-        context_value = request_local["context"]
-        request_local = copy(request_local)
-        if isinstance(context_value, dict):
-            request_local["context"] = json.dumps(context_value)
-        elif context_value is None:
-            del request_local["context"]
-
-    result_str = _internal.tpe_reauthorize(
-        request_local,
-        _normalize_tpe_euid(principal),
-        _normalize_tpe_euid(action),
-        _normalize_tpe_euid(resource),
+    for key in ("principal", "action", "resource"):
+        if request.get(key) is None:
+            raise ValueError(f"TPE requires request field '{key}'")
+    context = request.get("context")
+    return _internal.tpe_authorize(
+        _normalize_tpe_euid(request["principal"]),
+        _normalize_tpe_euid(request["action"]),
+        _normalize_tpe_euid(request["resource"]),
         policies,
         _normalize_tpe_entities(entities),
         _internal_schema_required(schema),
-        None if context is None else json.dumps(context),
-        None if concrete_entities is None else _internal_entities(concrete_entities),
+        json.dumps(context) if isinstance(context, dict) else context,
         verbose,
     )
-    return AuthzResult(json.loads(result_str))
 
 
 def validate_policies(policies: str,

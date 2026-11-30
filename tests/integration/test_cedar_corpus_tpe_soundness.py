@@ -5,7 +5,7 @@ requests whose expected decisions, reasons, and error counts come from
 Cedar's differential testing against its Lean model. TPE has no fixtures of
 its own there, but each concrete request gives a soundness property:
 
-* With every input known, ``tpe_authorize`` must reach the expected decision.
+* With every input known, ``is_authorized_tpe`` must reach the expected decision.
 * With the resource id, the principal id, the context, or all three unknown,
   any decision TPE does reach must be the expected one. ``reauthorize`` with
   the original concrete request must then reproduce the expected decision,
@@ -106,14 +106,15 @@ def _check_request(stem: str,
     )
 
     for v in VARIANTS:
-        principal = _type_only(request_model["principal"]) if v.unknown_principal else request_model["principal"]
-        resource = _type_only(request_model["resource"]) if v.unknown_resource else request_model["resource"]
+        partial_request = concrete_request.copy()
+        if v.unknown_principal:
+            partial_request["principal"] = _type_only(concrete_request["principal"])
+        if v.unknown_resource:
+            partial_request["resource"] = _type_only(concrete_request["resource"])
+        if v.unknown_context:
+            del partial_request["context"]
         try:
-            result = cedarpy.tpe_authorize(
-                principal, request_model["action"], resource,
-                policies, entities, schema,
-                context=None if v.unknown_context else context,
-            )
+            result = cedarpy.is_authorized_tpe(partial_request, policies, entities, schema)
         except ValueError as e:
             if not policies_validate and "policy failed to validate against the schema" in str(e):
                 return False  # Every variant raises the same way.

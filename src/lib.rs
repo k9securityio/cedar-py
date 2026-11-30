@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, Error, Result};
@@ -574,28 +575,13 @@ impl<'a, 'py> FromPyObject<'a, 'py> for TpeEntitiesArg {
     }
 }
 
-fn resolve_policies_eager<'a>(
-    policies: &'a PoliciesArg,
-    slot: &'a mut Option<PolicySet>,
-) -> PyResult<&'a PolicySet> {
-    let mut errs: Vec<Error> = vec![];
-    let resolved = policies.resolve(slot, &mut errs, false);
-    match errs.into_iter().next() {
-        Some(e) => Err(pyo3::exceptions::PyValueError::new_err(e.to_string())),
-        None => Ok(resolved),
-    }
-}
-
-fn resolve_entities_eager<'a>(
-    entities: &'a EntitiesArg,
-    slot: &'a mut Option<Entities>,
-    schema: Option<&Schema>,
-) -> PyResult<&'a Entities> {
-    let mut errs: Vec<Error> = vec![];
-    let resolved = entities.resolve(slot, schema, &mut errs);
-    match errs.into_iter().next() {
-        Some(e) => Err(pyo3::exceptions::PyValueError::new_err(e.to_string())),
-        None => Ok(resolved),
+impl EntitiesArg {
+    fn into_shared(self, schema: &Schema) -> PyResult<Arc<Entities>> {
+        match self {
+            Self::Handle(handle) => Ok(Arc::clone(&handle.get().inner)),
+            Self::Source(s) => load_entities(&s, Some(schema)).map(Arc::new)
+                .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:#}"))),
+        }
     }
 }
 
@@ -627,46 +613,45 @@ fn build_classification<'py>(
         .unbind())
 }
 
-/// Storage for the Cedar values a TPE call parses from source text. A handle
-/// argument is borrowed in place and leaves its slot empty. The caller owns
-/// the slots so `TpePrepared` can borrow from them: `Schema::clone()` is a deep
-/// copy, so neither the schema nor the policy set is cloned per call.
-#[derive(Default)]
-struct TpeSlots {
-    schema: Option<Schema>,
-    policy_set: Option<PolicySet>,
-    entities: Option<Entities>,
-}
-
-/// The Cedar state one TPE call needs. The schema, policy set, and concrete
-/// entities borrow from the call's arguments or its `TpeSlots`.
-struct TpePrepared<'a> {
-    schema: &'a Schema,
-    policy_set: &'a PolicySet,
+/// Cedar's `TpeResponse` borrows its partial request, entities, and schema.
+/// Keep the parsed inputs instead; rerunning TPE gives us a response on which
+/// Cedar can perform its consistency checks without reparsing any of them.
+#[pyclass(name = "_TpeState", module = "cedarpy._internal", frozen)]
+struct TpeState {
+    schema: Arc<Schema>,
+    policy_set: Arc<PolicySet>,
     partial_request: PartialRequest,
     partial_entities: PartialEntities,
-    /// The concrete entities TPE ran against, absent when a partial entity
-    /// document was supplied (reauthorization then requires concrete ones).
-    concrete_entities: Option<&'a Entities>,
-    build_request_duration: std::time::Duration,
+    known_context: Option<Context>,
+    concrete_entities: Option<Arc<Entities>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn tpe_prepare<'a>(
+impl TpeState {
+    fn evaluate(&self) -> PyResult<TpeResponse<'_>> {
+        self.policy_set.tpe(&self.partial_request, &self.partial_entities, &self.schema)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("tpe evaluation failed: {e}")))
+    }
+}
+
+fn tpe_prepare(
     principal: &Bound<'_, PyAny>,
     action: &Bound<'_, PyAny>,
     resource: &Bound<'_, PyAny>,
-    policies: &'a PoliciesArg,
-    entities: &'a TpeEntitiesArg,
-    schema: &'a Option<SchemaArg>,
+    policies: PoliciesArg,
+    entities: TpeEntitiesArg,
+    schema: SchemaArg,
     context: Option<&str>,
-    slots: &'a mut TpeSlots,
-) -> PyResult<TpePrepared<'a>> {
-    let TpeSlots { schema: schema_slot, policy_set: policy_set_slot, entities: entities_slot } = slots;
-    let schema: &'a Schema = resolve_schema_arg_eager(schema, schema_slot)?
-        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("tpe_authorize requires a non-empty schema"))?;
-
-    let policy_set = resolve_policies_eager(policies, policy_set_slot)?;
+) -> PyResult<(TpeState, std::time::Duration)> {
+    let schema = match schema {
+        SchemaArg::Handle(handle) => Arc::clone(&handle.get().inner),
+        SchemaArg::Source(s) => Arc::new(parse_schema_arg(Some(&s))?.ok_or_else(||
+            pyo3::exceptions::PyValueError::new_err("tpe_authorize requires a non-empty schema"))?),
+    };
+    let policy_set = match policies {
+        PoliciesArg::Handle(handle) => Arc::clone(&handle.get().inner),
+        PoliciesArg::Source(s) => Arc::new(PolicySet::from_str(&s).map_err(|e|
+            pyo3::exceptions::PyValueError::new_err(format!("policy parse errors:\n{e:#}")))?),
+    };
 
     let action_euid: EntityUid = euid_input_from_value(action, || "action".to_string())?
         .parse("action")
@@ -674,18 +659,18 @@ fn tpe_prepare<'a>(
 
     let (partial_entities, concrete_entities) = match entities {
         TpeEntitiesArg::Concrete(arg) => {
-            let concrete = resolve_entities_eager(arg, entities_slot, Some(schema))?;
+            let concrete = arg.into_shared(&schema)?;
             // `from_concrete` takes `Entities` by value, so this one clone stays.
-            let partial = PartialEntities::from_concrete(concrete.clone(), schema).map_err(|e| {
+            let partial = PartialEntities::from_concrete((*concrete).clone(), &schema).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("failed to load entities for tpe: {e}"))
             })?;
             (partial, Some(concrete))
         }
         TpeEntitiesArg::Partial(json_text) => {
-            let value: serde_json::Value = serde_json::from_str(json_text).map_err(|e| {
+            let value: serde_json::Value = serde_json::from_str(&json_text).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("failed to parse partial entities as JSON: {e}"))
             })?;
-            let partial = PartialEntities::from_json_value(value, schema).map_err(|e| {
+            let partial = PartialEntities::from_json_value(value, &schema).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("failed to load partial entities for tpe: {e}"))
             })?;
             (partial, None)
@@ -697,7 +682,7 @@ fn tpe_prepare<'a>(
     // `is_authorized_partial`. An explicitly empty context is `{}`.
     let cedar_context = match context {
         Some(ctx_json) => Some(
-            Context::from_json_str(ctx_json, Some((schema, &action_euid))).map_err(|e| {
+            Context::from_json_str(ctx_json, Some((&schema, &action_euid))).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("failed to parse context: {e}"))
             })?,
         ),
@@ -709,20 +694,20 @@ fn tpe_prepare<'a>(
         parse_partial_entity_uid(&partial_euid_from_value(principal, "principal")?, "principal")?,
         action_euid,
         parse_partial_entity_uid(&partial_euid_from_value(resource, "resource")?, "resource")?,
-        cedar_context,
-        schema,
+        cedar_context.clone(),
+        &schema,
     )
     .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("failed to build partial request: {e}")))?;
     let build_request_duration = t_build_request.elapsed();
 
-    Ok(TpePrepared {
+    Ok((TpeState {
         schema,
         policy_set,
         partial_request,
         partial_entities,
+        known_context: cedar_context,
         concrete_entities,
-        build_request_duration,
-    })
+    }, build_request_duration))
 }
 
 /// Evaluate a request whose principal or resource is known only by type,
@@ -748,17 +733,12 @@ fn tpe_authorize(
     verbose: Option<bool>,
 ) -> PyResult<Py<PyAny>> {
     let verbose = verbose.unwrap_or(false);
-    let schema = Some(schema);
-    let mut slots = TpeSlots::default();
-    let prepared = tpe_prepare(
-        principal, action, resource, &policies, &entities, &schema, context.as_deref(), &mut slots,
+    let (state, build_request_duration) = tpe_prepare(
+        principal, action, resource, policies, entities, schema, context.as_deref(),
     )?;
 
     let t_tpe = Instant::now();
-    let response = prepared
-        .policy_set
-        .tpe(&prepared.partial_request, &prepared.partial_entities, prepared.schema)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("tpe evaluation failed: {e}")))?;
+    let response = state.evaluate()?;
     let tpe_duration = t_tpe.elapsed();
 
     if verbose {
@@ -809,10 +789,10 @@ fn tpe_authorize(
     // Every residual, including the concretely true, false, and error ones,
     // as a reusable handle. A caller re-evaluates it with is_authorized once
     // the unknowns are bound.
-    let residual_policy_set = Py::new(py, PyPolicySet { inner: response.policy_set() })?;
+    let residual_policy_set = Py::new(py, PyPolicySet { inner: Arc::new(response.policy_set()) })?;
 
     let metrics = PyDict::new(py);
-    metrics.set_item("build_request_duration_micros", prepared.build_request_duration.as_micros())?;
+    metrics.set_item("build_request_duration_micros", build_request_duration.as_micros())?;
     metrics.set_item("tpe_duration_micros", tpe_duration.as_micros())?;
 
     let result_cls = cedarpy.getattr("TpeAuthzResult")?;
@@ -825,84 +805,61 @@ fn tpe_authorize(
             build_mapping(&classes, residual_policies)?,
             residual_policy_set,
             metrics,
+            Py::new(py, state)?,
         ))?
         .unbind())
 }
 
-/// Re-run TPE on the partial inputs, then authorize a concrete request.
-/// Cedar checks the concrete request and entities against the partial ones
-/// before evaluating the reduced policies.
-///
-/// :raises ValueError: on inconsistent or unresolvable input, including a
-///     concrete request that contradicts the partial one.
-#[pyfunction]
-#[pyo3(signature = (request, principal, action, resource, policies, entities, schema, context = None, concrete_entities = None, verbose = false))]
-#[allow(clippy::too_many_arguments)]
-fn tpe_reauthorize(
-    request: &Bound<'_, PyDict>,
-    principal: &Bound<'_, PyAny>,
-    action: &Bound<'_, PyAny>,
-    resource: &Bound<'_, PyAny>,
-    policies: PoliciesArg,
-    entities: TpeEntitiesArg,
-    schema: SchemaArg,
-    context: Option<String>,
-    concrete_entities: Option<EntitiesArg>,
-    verbose: Option<bool>,
-) -> PyResult<String> {
-    let verbose = verbose.unwrap_or(false);
-    let schema = Some(schema);
-    let mut slots = TpeSlots::default();
-    let prepared = tpe_prepare(
-        principal, action, resource, &policies, &entities, &schema, context.as_deref(), &mut slots,
-    )?;
+#[pymethods]
+impl TpeState {
+    /// Re-run TPE on the saved inputs. Cedar checks the concrete inputs against
+    /// the partial ones before evaluating the reduced policies.
+    #[pyo3(signature = (request, concrete_entities, verbose))]
+    fn reauthorize(
+        &self,
+        request: &Bound<'_, PyDict>,
+        concrete_entities: Option<EntitiesArg>,
+        verbose: bool,
+    ) -> PyResult<String> {
+        let concrete = match concrete_entities {
+            Some(arg) => arg.into_shared(&self.schema)?,
+            None => self.concrete_entities.clone().ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "reauthorize needs concrete entities: the tpe_authorize call it came from ran \
+                     against a partial entity document, so pass entities=... to reauthorize",
+                )
+            })?,
+        };
 
-    let mut supplied_slot: Option<Entities> = None;
-    let concrete = match &concrete_entities {
-        Some(arg) => resolve_entities_eager(arg, &mut supplied_slot, Some(prepared.schema))?,
-        None => prepared.concrete_entities.ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err(
-                "reauthorize needs concrete entities: the tpe_authorize call it came from ran \
-                 against a partial entity document, so pass entities=... to reauthorize",
-            )
-        })?,
-    };
+        let t_request = Instant::now();
+        let request_args = to_request_args(request)?;
+        let concrete_request = request_args
+            .get_request_with_default_context(Some(&self.schema), self.known_context.as_ref())
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:#}")))?;
+        let build_request_duration = t_request.elapsed();
 
-    let request_args = to_request_args(request)?;
-    let concrete_request = request_args
-        .get_request(Some(prepared.schema))
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e:#}")))?;
+        let t_tpe = Instant::now();
+        let response = self.evaluate()?;
+        let tpe_duration = t_tpe.elapsed();
 
-    let t_tpe = Instant::now();
-    let response = prepared
-        .policy_set
-        .tpe(&prepared.partial_request, &prepared.partial_entities, prepared.schema)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("tpe evaluation failed: {e}")))?;
-    let tpe_duration = t_tpe.elapsed();
+        let t_reauthorize = Instant::now();
+        let reauthorized = response.reauthorize(&concrete_request, &concrete)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("reauthorization failed: {e}")))?;
+        let reauthorize_duration = t_reauthorize.elapsed();
 
-    let t_reauthorize = Instant::now();
-    let reauthorized = response
-        .reauthorize(&concrete_request, concrete)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("reauthorization failed: {e}")))?;
-    let reauthorize_duration = t_reauthorize.elapsed();
-
-    if verbose {
-        println!("tpe_reauthorize decision: {:?}", reauthorized.decision());
+        if verbose {
+            println!("reauthorize decision: {:?}", reauthorized.decision());
+        }
+        let metrics = HashMap::from([
+            (String::from("build_request_duration_micros"), build_request_duration.as_micros()),
+            (String::from("tpe_duration_micros"), tpe_duration.as_micros()),
+            (String::from("reauthorize_duration_micros"), reauthorize_duration.as_micros()),
+        ]);
+        // The residuals retain the original policy ids and annotations.
+        let ans = AuthzResponse::new(reauthorized, &self.policy_set, metrics, request_args.correlation_id);
+        serde_json::to_string(&ans)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
-
-    let mut metrics: HashMap<String, u128> = HashMap::new();
-    metrics.insert(String::from("build_request_duration_micros"), prepared.build_request_duration.as_micros());
-    metrics.insert(String::from("tpe_duration_micros"), tpe_duration.as_micros());
-    metrics.insert(String::from("reauthorize_duration_micros"), reauthorize_duration.as_micros());
-
-    // The residuals carry the PolicyId and annotations of the policies they
-    // came from, so the response labels match a full is_authorized call.
-    let residual_policy_set = response.policy_set();
-    let ans = AuthzResponse::new(
-        reauthorized, &residual_policy_set, metrics, request_args.correlation_id.clone(),
-    );
-    serde_json::to_string(&ans)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
 }
 
 /// Parse Cedar policy text into typed cedarpy.pst nodes.
@@ -947,7 +904,7 @@ fn policies_to_pst(py: Python<'_>, s: String) -> PyResult<Py<PyAny>> {
 // threads); see `PoliciesArg::resolve`.
 #[pyclass(name = "PolicySet", frozen)]
 struct PyPolicySet {
-    inner: PolicySet,
+    inner: Arc<PolicySet>,
 }
 
 #[pymethods]
@@ -970,7 +927,7 @@ impl PyPolicySet {
     #[pyo3(signature = (s, *, release_gil = false))]
     fn from_str(py: Python<'_>, s: &str, release_gil: bool) -> PyResult<Self> {
         maybe_detach(py, release_gil, || match PolicySet::from_str(s) {
-            Ok(inner) => Ok(PyPolicySet { inner }),
+            Ok(inner) => Ok(PyPolicySet { inner: Arc::new(inner) }),
             // `{:#}` renders the full, span-annotated set of parse errors,
             // matching the detail of the string-authorization parse path.
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
@@ -992,7 +949,7 @@ impl PyPolicySet {
     #[pyo3(signature = (s, *, release_gil = false))]
     fn from_json_str(py: Python<'_>, s: &str, release_gil: bool) -> PyResult<Self> {
         maybe_detach(py, release_gil, || match PolicySet::from_json_str(s) {
-            Ok(inner) => Ok(PyPolicySet { inner }),
+            Ok(inner) => Ok(PyPolicySet { inner: Arc::new(inner) }),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         })
     }
@@ -1037,7 +994,7 @@ impl PyPolicySet {
     fn from_pst(py: Python<'_>, node: &Bound<'_, PyAny>, release_gil: bool) -> PyResult<Self> {
         let pst_set = read_policy_set(node)?;
         maybe_detach(py, release_gil, || match PolicySet::from_pst(pst_set) {
-            Ok(inner) => Ok(PyPolicySet { inner }),
+            Ok(inner) => Ok(PyPolicySet { inner: Arc::new(inner) }),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         })
     }
@@ -1062,7 +1019,7 @@ impl PyPolicySet {
     fn with_added_str(&self, fragment: &str) -> PyResult<Self> {
         let added = PolicySet::from_str(fragment)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{:#}", e)))?;
-        let mut merged = self.inner.clone();
+        let mut merged = (*self.inner).clone();
         // `rename_duplicates = true`: renumber the fragment's per-parse ids that
         // collide with the base, so a surface-syntax fragment (whose ids always
         // restart at `policy0`) composes with a non-empty base exactly as the
@@ -1072,7 +1029,7 @@ impl PyPolicySet {
         merged
             .merge(&added, true)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-        Ok(PyPolicySet { inner: merged })
+        Ok(PyPolicySet { inner: Arc::new(merged) })
     }
 
     /// Return a NEW `PolicySet` handle: this set with `links` applied. Each
@@ -1213,11 +1170,11 @@ impl PyPolicySet {
     /// :raises ValueError: if `link_id` is not a template-linked policy in the
     ///     set (no such id, or it names a static policy or a template).
     fn without_linked(&self, link_id: &str) -> PyResult<Self> {
-        let mut merged = self.inner.clone();
+        let mut merged = (*self.inner).clone();
         merged
             .unlink(PolicyId::new(link_id))
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("unlink failed: {e}")))?;
-        Ok(PyPolicySet { inner: merged })
+        Ok(PyPolicySet { inner: Arc::new(merged) })
     }
 
     /// The number of policies in the set.
@@ -1250,7 +1207,7 @@ impl PyPolicySet {
         &self,
         specs: Vec<(String, String, HashMap<SlotId, EntityUid>)>,
     ) -> PyResult<Self> {
-        let mut merged = self.inner.clone();
+        let mut merged = (*self.inner).clone();
         let id_index = build_template_id_index(&merged);
         for (template_id, new_id, values) in specs {
             let resolved = resolve_template_id(&merged, &id_index, &template_id)?;
@@ -1258,7 +1215,7 @@ impl PyPolicySet {
                 .link(resolved, PolicyId::new(new_id), values)
                 .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("template link failed: {e}")))?;
         }
-        Ok(PyPolicySet { inner: merged })
+        Ok(PyPolicySet { inner: Arc::new(merged) })
     }
 }
 
@@ -1404,7 +1361,7 @@ fn parse_link_spec(
 // threads); see `EntitiesArg::resolve`.
 #[pyclass(name = "Entities", frozen)]
 struct PyEntities {
-    inner: Entities,
+    inner: Arc<Entities>,
 }
 
 #[pymethods]
@@ -1434,7 +1391,7 @@ impl PyEntities {
             let mut slot: Option<Schema> = None;
             let schema_ref = resolve_schema_arg_eager(&schema, &mut slot)?;
             match Entities::from_json_str(s, schema_ref) {
-                Ok(inner) => Ok(PyEntities { inner }),
+                Ok(inner) => Ok(PyEntities { inner: Arc::new(inner) }),
                 Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
             }
         })
@@ -1457,8 +1414,8 @@ impl PyEntities {
         // Clone keeps the handle immutable; `add_entities_from_json_str` consumes
         // the clone and parses only `delta` (not the base) before recomputing the
         // transitive closure.
-        match self.inner.clone().add_entities_from_json_str(delta, schema_ref) {
-            Ok(inner) => Ok(PyEntities { inner }),
+        match (*self.inner).clone().add_entities_from_json_str(delta, schema_ref) {
+            Ok(inner) => Ok(PyEntities { inner: Arc::new(inner) }),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         }
     }
@@ -1508,7 +1465,7 @@ impl PyEntities {
 /// `Schema.from_str`, whichever format it was constructed from).
 #[pyclass(name = "Schema", frozen)]
 struct PySchema {
-    inner: Schema,
+    inner: Arc<Schema>,
     // The pre-compilation fragment. `Schema` is a one-way compilation with no
     // render-back API, but `SchemaFragment` round-trips — keep it so `__str__`
     // can render the schema.
@@ -1522,7 +1479,7 @@ impl PySchema {
     /// the constructors.
     fn from_fragment(fragment: SchemaFragment) -> PyResult<Self> {
         match Schema::from_schema_fragments([fragment.clone()]) {
-            Ok(inner) => Ok(PySchema { inner, fragment }),
+            Ok(inner) => Ok(PySchema { inner: Arc::new(inner), fragment }),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         }
     }
@@ -1766,7 +1723,7 @@ impl EntitiesArg {
     /// string-path local.
     fn resolve_partial(&self, schema: Option<&Schema>, errs: &mut Vec<Error>) -> Entities {
         match self {
-            EntitiesArg::Handle(handle) => handle.get().inner.clone().partial(),
+            EntitiesArg::Handle(handle) => (*handle.get().inner).clone().partial(),
             EntitiesArg::Source(entities) => {
                 make_entities(entities, schema, errs).partial()
             }
@@ -1823,11 +1780,15 @@ pub struct RequestArgs {
 impl RequestArgs {
     /// Turn this `RequestArgs` into the appropriate `Request` object
     fn get_request(&self, schema: Option<&Schema>) -> Result<Request> {
+        self.get_request_with_default_context(schema, None)
+    }
+
+    fn get_request_with_default_context(&self, schema: Option<&Schema>, default_context: Option<&Context>) -> Result<Request> {
         let principal: EntityUid = self.principal.parse("principal")?;
         let action: EntityUid = self.action.parse("action")?;
         let resource: EntityUid = self.resource.parse("resource")?;
         let context: Context = match &self.context_json {
-            None => Context::empty(),
+            None => default_context.cloned().unwrap_or_else(Context::empty),
             Some(context_json_str) => {
                 // Must provide action EUID because actions define their own schemas
                 Context::from_json_str(context_json_str,
@@ -2272,7 +2233,7 @@ fn validate(policies: &str, schema: &SchemaArg) -> String {
 
     // Resolve schema (required for validation)
     let cedar_schema: Schema = match schema {
-        SchemaArg::Handle(handle) => handle.get().inner.clone(),
+        SchemaArg::Handle(handle) => (*handle.get().inner).clone(),
         SchemaArg::Source(s) => {
             let trimmed_schema = s.trim();
             if trimmed_schema.is_empty() {
@@ -2541,7 +2502,7 @@ fn _internal(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(policies_from_json_str, m)?)?;
     m.add_function(wrap_pyfunction!(policies_to_pst, m)?)?;
     m.add_function(wrap_pyfunction!(tpe_authorize, m)?)?;
-    m.add_function(wrap_pyfunction!(tpe_reauthorize, m)?)?;
+    m.add_class::<TpeState>()?;
     m.add_function(wrap_pyfunction!(validate_policies, m)?)?;
     Ok(())
 }
