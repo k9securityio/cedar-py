@@ -81,10 +81,12 @@ def _check_request(stem: str,
                    policies_validate: bool,
                    known_entity_uids: set[tuple[str, str]],
                    policy_entity_uids: set[tuple[str, str]],
-                   report: Callable[[str, str, str], None]) -> None:
+                   report: Callable[[str, str, str], None]) -> bool:
     """Check every variant of one corpus request and report each mismatch.
 
-    ``report(category, variant, message)`` records a finding."""
+    ``report(category, variant, message)`` records a finding. Returns
+    ``False`` when TPE refused the request because its policies fail schema
+    validation (allowed; see the module docstring), ``True`` otherwise."""
     expected = Decision(request_model["decision"].capitalize())
     expected_reasons = set(request_model["reason"])
     expected_error_count = len(request_model["errors"])
@@ -114,7 +116,7 @@ def _check_request(stem: str,
             )
         except ValueError as e:
             if not policies_validate and "policy failed to validate against the schema" in str(e):
-                return  # Every variant raises the same way; see the module docstring.
+                return False  # Every variant raises the same way.
             report("tpe_raised", v.name, f"{where}: {e}")
             continue
 
@@ -143,6 +145,7 @@ def _check_request(stem: str,
             report("reauthorize_wrong_error_count", v.name,
                    f"{where}: expected {expected_error_count} errors, got "
                    f"{len(reauthorized.diagnostics.errors)}: {reauthorized.diagnostics.errors}")
+    return True
 
 
 @dataclass(frozen=True)
@@ -180,21 +183,31 @@ def load_handles(corpus_dir: Path, stem: str) -> Optional[_LoadedTest]:
     )
 
 
-def check_corpus_test(corpus_dir: Path, stem: str, report: Callable[[str, str, str], None]) -> int:
-    """Check every schema-validated request of one corpus test.
+@dataclass
+class FileOutcome:
+    """How many requests of one corpus test were checked, and why others were not."""
+    unparseable: bool = False
+    checked: int = 0
+    refused_invalid_policies: int = 0
+    not_schema_validated: int = 0
 
-    Returns the number of requests checked."""
+
+def check_corpus_test(corpus_dir: Path, stem: str, report: Callable[[str, str, str], None]) -> FileOutcome:
+    """Check every schema-validated request of one corpus test."""
+    outcome = FileOutcome()
     t = load_handles(corpus_dir, stem)
     if t is None:
-        return 0
-    checked = 0
+        outcome.unparseable = True
+        return outcome
     for index, request_model in enumerate(t.requests):
         if not request_model.get("validateRequest", True):
-            continue
-        _check_request(stem, index, request_model, t.policies, t.entities, t.schema,
-                       t.policies_validate, t.known_entity_uids, t.policy_entity_uids, report)
-        checked += 1
-    return checked
+            outcome.not_schema_validated += 1
+        elif _check_request(stem, index, request_model, t.policies, t.entities, t.schema,
+                            t.policies_validate, t.known_entity_uids, t.policy_entity_uids, report):
+            outcome.checked += 1
+        else:
+            outcome.refused_invalid_policies += 1
+    return outcome
 
 
 def _corpus_stems() -> list[str]:
@@ -208,8 +221,45 @@ def _corpus_stems() -> list[str]:
 CORPUS_STEMS = _corpus_stems()
 
 
+# Requests checked per corpus test, filled in by test_corpus_tpe_soundness and
+# read by test_corpus_tpe_checked_request_floor, which pytest runs after it
+# (tests in a module run in definition order).
+_CHECKED_BY_STEM: dict[str, int] = {}
+
+# At 4.15.0, 34,791 of the 43,880 schema-validated corpus requests are checked;
+# the rest have policies that fail schema validation, which TPE refuses.
+# Upstream regenerates the corpus each release, so lower this deliberately
+# when a new corpus is smaller, not to make a failure go away.
+MIN_CHECKED_REQUESTS = 30_000
+
+
 @pytest.mark.parametrize("stem", CORPUS_STEMS)
 def test_corpus_tpe_soundness(corpus_dir: Path, stem: str) -> None:  # noqa: F811
     findings: list[str] = []
-    check_corpus_test(corpus_dir, stem, lambda cat, variant, msg: findings.append(f"[{cat}/{variant}] {msg}"))
+    outcome = check_corpus_test(
+        corpus_dir, stem, lambda cat, variant, msg: findings.append(f"[{cat}/{variant}] {msg}")
+    )
+    _CHECKED_BY_STEM[stem] = outcome.checked
     assert not findings, "\n".join(findings[:20])
+    # Skips make the unchecked part of the corpus visible in the pytest summary.
+    if outcome.unparseable:
+        pytest.skip("policies, schema, or entities fail to parse")
+    if outcome.checked == 0 and outcome.refused_invalid_policies:
+        pytest.skip("policies fail schema validation, so TPE refuses them")
+    if outcome.checked == 0:
+        pytest.skip("no schema-validated requests")
+
+
+def test_corpus_tpe_checked_request_floor(corpus_dir: Path) -> None:  # noqa: F811
+    """Guards against the check silently covering less of the corpus.
+
+    A passing soundness run says nothing about how many requests it checked.
+    This fails if far fewer were checked than expected, for example because
+    TPE started refusing many more policy sets after an engine bump."""
+    if len(_CHECKED_BY_STEM) < len(CORPUS_STEMS):
+        pytest.skip("the floor needs every corpus test to run; it was filtered or ran out of order")
+    checked = sum(_CHECKED_BY_STEM.values())
+    assert checked >= MIN_CHECKED_REQUESTS, (
+        f"only {checked} corpus requests were checked against TPE; expected at least "
+        f"{MIN_CHECKED_REQUESTS}. See the skip reasons in the pytest summary (-rs)."
+    )
