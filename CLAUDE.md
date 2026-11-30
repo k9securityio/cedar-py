@@ -77,6 +77,7 @@ Documented in `docs/release-process.md`. Highlights:
 - **Publishing uses PyPI Trusted Publishing (OIDC)** — there is no `PYPI_API_TOKEN` secret and one must not be re-introduced. The `pypi-release` GitHub environment gates deployment with a manual reviewer approval and restricts to tags matching `v*`.
 - Version bump touches three files: `Cargo.toml` (line 5), `Cargo.lock` (auto on `cargo build`), and the cedarpy-release cell in the README compatibility table.
 - `maturin upload --skip-existing` makes the release job idempotent; re-running against an already-published version is safe.
+- **`make corpus-tests` is a manual release gate.** No CI job or release job runs the corpus suites, so run them on the release branch before opening the release PR.
 
 ## Conventions
 
