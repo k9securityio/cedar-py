@@ -45,7 +45,7 @@ corpus-tests: submodules
 	@echo Running auto-generated cedar corpus tests
 	@echo This suite is large \(7000+ files\) and may take several minutes.
 	set -e ;\
-	pytest tests/integration/test_cedar_corpus_tests.py
+	pytest tests/integration/test_cedar_corpus_tests.py tests/integration/test_cedar_corpus_tpe_soundness.py
 
 .PHONY: release
 release:
