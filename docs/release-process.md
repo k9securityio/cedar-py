@@ -39,6 +39,15 @@ git commit -am "release: bump version to X.Y.Z
 <summary of changes since last release>"
 ```
 
+Run the corpus suites locally on the release branch, against a release-mode build:
+
+```bash
+maturin develop --release
+make corpus-tests
+```
+
+CI does not run them: they cover Cedar's whole fuzzer corpus and take several minutes, so they are opt-in. The release is the last point to catch a regression they would find. Do not open the PR until they pass. A corpus-size guard (such as the `.cedar` file count in `test_corpus_policies_convert_to_pst`) can fail because upstream shipped a smaller corpus with an engine bump. Lower that guard deliberately, in its own commit, after checking that the smaller count comes from the corpus and not from cedarpy.
+
 Open the PR, wait for CI green across all platforms, and merge.
 
 After the merge, leave the `release/X.Y.Z` branch in place — both the local branch and the remote branch. Do not delete them as part of release cleanup.
