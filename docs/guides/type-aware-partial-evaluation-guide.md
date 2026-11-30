@@ -40,6 +40,15 @@ assert result.reauthorize(request, entities=docs).decision == Decision.Allow
 
 `residual_policy_set` is a `PolicySet` handle for **all reduced policies**, including true, false, and error results. Their scopes are unconstrained; any remaining checks are in the conditions.
 
+### Residuals that are certain to error
+
+TPE can find a subexpression that is certain to error while the rest of the condition is still undecided, for example `principal == User::"alice" && resource.n + 9223372036854775807 > 0` with `resource.n` known to be 1. The policy stays in `residual_ids`, and its residual holds a `pst.ResidualError` where the error was. If the error decides the whole condition, as when it is the left operand of `&&`, the policy is in `error_ids` instead and has no residual.
+
+Re-evaluation still reaches the right decision, but two things differ from a full `is_authorized` call. Both come from how Cedar stores the known error, as a call to an `error` function that does not exist ([cedar#2605](https://github.com/cedar-policy/cedar/issues/2605)):
+
+- `str(result.residual_policy_set)` renders the error as `error()`, and `PolicySet.from_str` raises `ValueError` on that text. Keep the `PolicySet` handle rather than its text.
+- `reauthorize`, and `is_authorized` with `residual_policy_set`, report the policy's error as "extension function `error` does not exist" rather than the original cause, such as an integer overflow. To see the cause, evaluate the original policies with `is_authorized`.
+
 ## Reauthorize with concrete data
 
 `result.reauthorize(request, entities=...)` returns an `AuthzResult`. It uses a snapshot of the original partial inputs. If the original entities were concrete, they are the default; if you supplied `PartialEntities`, you must pass concrete entities. The free function `tpe_reauthorize` takes the partial inputs explicitly.

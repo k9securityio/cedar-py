@@ -6,7 +6,7 @@ from cedarpy import (
     is_authorized, is_authorized_partial, tpe_authorize, tpe_reauthorize,
 )
 from cedarpy.pst import (
-    BinaryOp, EntityType, EntityUid, GetAttr, ScopeAny, Template, Var, entity_uids,
+    BinaryOp, EntityType, EntityUid, GetAttr, ResidualError, ScopeAny, Template, Var, entity_uids,
 )
 
 SCHEMA = """
@@ -239,6 +239,109 @@ class TestEntityUidInputForms(unittest.TestCase):
     def test_unusable_euid_input_type_raises(self):
         with self.assertRaises(TypeError):
             tpe_authorize(42, 'Action::"view"', "Doc", POLICIES, "[]", SCHEMA)
+
+
+COUNTER_SCHEMA = """
+    entity User;
+    entity Doc = { n: Long };
+    action "view" appliesTo { principal: [User], resource: [Doc] };
+"""
+
+# With resource.n = 1 the addition overflows Long, so the right operand is
+# certain to error. The left operand stays undecided while the principal id is
+# unknown, so TPE keeps the policy as a residual holding a ResidualError.
+ERROR_ON_THE_RIGHT = """
+    permit(principal, action == Action::"view", resource)
+    when { principal == User::"alice" && resource.n + 9223372036854775807 > 0 };
+"""
+
+# The same condition with the operands swapped. `&&` evaluates its left operand
+# first, so the error decides the whole policy.
+ERROR_ON_THE_LEFT = """
+    permit(principal, action == Action::"view", resource)
+    when { resource.n + 9223372036854775807 > 0 && principal == User::"alice" };
+"""
+
+COUNTER_DOC = '[{"uid": {"type": "Doc", "id": "d1"}, "attrs": {"n": 1}, "parents": []}]'
+
+
+def _counter_request(principal_id):
+    return {
+        "principal": f'User::"{principal_id}"', "action": 'Action::"view"',
+        "resource": 'Doc::"d1"', "context": {},
+    }
+
+
+class TestErroringResiduals(unittest.TestCase):
+    """A subexpression TPE knows will error, inside a residual.
+
+    Several assertions here pin current upstream behavior from cedar#2605
+    (https://github.com/cedar-policy/cedar/issues/2605): Cedar stores the
+    known error as a call to an `error` function that does not exist. When
+    upstream fixes that, these tests fail by design: update them and the
+    "Residuals that are certain to error" section of the guide together.
+    """
+
+    def _residual(self):
+        return tpe_authorize("User", 'Action::"view"', 'Doc::"d1"', ERROR_ON_THE_RIGHT, COUNTER_DOC, COUNTER_SCHEMA)
+
+    def test_an_error_on_the_right_leaves_a_residual(self):
+        result = self._residual()
+        self.assertEqual(result.decision, Decision.NoDecision)
+        self.assertEqual(result.permits.residual_ids, ("policy0",))
+        self.assertEqual(result.permits.error_ids, ())
+
+    def test_the_residual_holds_a_residual_error_node(self):
+        expr = self._residual().residual_policies["policy0"].clauses[0].expr
+        match expr:
+            case BinaryOp(op="and", left=BinaryOp(op="eq", left=Var(name="principal")), right=ResidualError()):
+                matched = True
+            case _:
+                matched = False
+        self.assertTrue(matched, expr)
+
+    def test_an_error_on_the_left_errors_the_whole_policy(self):
+        result = tpe_authorize("User", 'Action::"view"', 'Doc::"d1"', ERROR_ON_THE_LEFT, COUNTER_DOC, COUNTER_SCHEMA)
+        self.assertEqual(result.decision, Decision.Deny)
+        self.assertEqual(result.permits.error_ids, ("policy0",))
+        self.assertEqual(result.residual_policies, {})
+
+    def test_the_residual_policy_set_renders_text_that_does_not_parse(self):
+        # cedar#2605: the known error renders as `error()`.
+        text = str(self._residual().residual_policy_set)
+        self.assertIn("error()", text)
+        with self.assertRaisesRegex(ValueError, "`error` is not a valid function"):
+            PolicySet.from_str(text)
+
+    def test_binding_the_unknown_reaches_the_full_decision(self):
+        result = self._residual()
+        for principal_id in ("alice", "bob"):
+            with self.subTest(principal=principal_id):
+                request = _counter_request(principal_id)
+                full = is_authorized(request, ERROR_ON_THE_RIGHT, COUNTER_DOC, COUNTER_SCHEMA)
+                via_handle = is_authorized(request, result.residual_policy_set, COUNTER_DOC, COUNTER_SCHEMA)
+                reauthorized = result.reauthorize(request)
+                self.assertEqual(full.decision, Decision.Deny)
+                self.assertEqual(via_handle.decision, full.decision)
+                self.assertEqual(reauthorized.decision, full.decision)
+                self.assertEqual(len(via_handle.diagnostics.errors), len(full.diagnostics.errors))
+                self.assertEqual(len(reauthorized.diagnostics.errors), len(full.diagnostics.errors))
+
+    def test_reevaluating_the_residual_reports_a_different_error(self):
+        # The policy errors in both cases, but only the full evaluation names
+        # the cause. Re-evaluating the residual reports the missing `error`
+        # function instead (cedar#2605).
+        result = self._residual()
+        request = _counter_request("alice")
+        full = is_authorized(request, ERROR_ON_THE_RIGHT, COUNTER_DOC, COUNTER_SCHEMA)
+        self.assertIn("integer overflow", full.diagnostics.errors[0])
+        for name, response in (
+            ("reauthorize", result.reauthorize(request)),
+            ("residual handle", is_authorized(request, result.residual_policy_set, COUNTER_DOC, COUNTER_SCHEMA)),
+        ):
+            with self.subTest(path=name):
+                self.assertEqual(len(response.diagnostics.errors), 1)
+                self.assertIn("extension function `error` does not exist", response.diagnostics.errors[0])
 
 
 class TestResidualPolicySetHandle(unittest.TestCase):
