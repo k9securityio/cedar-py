@@ -383,6 +383,20 @@ class TestPartialEntities(unittest.TestCase):
         as_text = PartialEntities.from_json('[{"uid": {"type": "Doc", "id": "d1"}, "parents": []}]')
         self.assertEqual(as_text, PartialEntities.from_json(PARTIAL_ENTITIES))
 
+    def test_from_json_rejects_a_dict_at_construction(self):
+        # Cedar reads an entity document only as a list, so no dict can work.
+        # A single entity dict is the likely mistake.
+        for not_a_list in (PARTIAL_ENTITIES[0], {}, {'Doc::"d1"': PARTIAL_ENTITIES[0]}):
+            with self.subTest(not_a_list=not_a_list):
+                with self.assertRaisesRegex(TypeError, "wrap a single entity in a list"):
+                    PartialEntities.from_json(not_a_list)
+
+    def test_from_json_rejects_other_types(self):
+        for value in (None, 42, (PARTIAL_ENTITIES[0],)):
+            with self.subTest(value=value):
+                with self.assertRaises(TypeError):
+                    PartialEntities.from_json(value)
+
     def test_malformed_partial_entities_raise(self):
         with self.assertRaises(ValueError):
             tpe_authorize(

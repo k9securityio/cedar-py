@@ -119,11 +119,25 @@ class PartialEntities:
     _partial_entities_json: str
 
     @staticmethod
-    def from_json(entities: str | list[dict] | dict) -> "PartialEntities":
-        """Build from a partial entity document, as JSON text or Python data."""
+    def from_json(entities: str | list[dict]) -> "PartialEntities":
+        """Build from a partial entity document: JSON text, or a list of entity dicts.
+
+        The JSON text is parsed later, when ``tpe_authorize`` runs, so
+        malformed text raises ``ValueError`` there.
+
+        :raises TypeError: if ``entities`` is neither ``str`` nor ``list``. A
+            partial entity document is a list, so a single entity dict or
+            any other mapping is rejected here rather than inside
+            ``tpe_authorize``, where Cedar would reject it with a JSON error.
+        """
         if isinstance(entities, str):
             return PartialEntities(entities)
-        return PartialEntities(json.dumps(entities))
+        if isinstance(entities, list):
+            return PartialEntities(json.dumps(entities))
+        raise TypeError(
+            "a partial entity document is JSON text or a list of entity dicts, "
+            f"not {type(entities).__name__}; wrap a single entity in a list"
+        )
 
 
 @dataclass(frozen=True)
