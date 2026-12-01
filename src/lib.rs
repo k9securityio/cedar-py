@@ -7,7 +7,7 @@ use anyhow::{Context as _, Error, Result};
 use cedar_policy::*;
 use cedar_policy_formatter::{Config, policies_str_to_pretty};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString, PyTuple};
+use pyo3::types::{PyDict, PyFrozenSet, PyFrozenSetBuilder, PyString, PyTuple};
 use cedar_policy::pst;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1484,6 +1484,22 @@ struct PySchema {
     fragment: SchemaFragment,
 }
 
+fn schema_entity_type<'py>(class: &Bound<'py, PyAny>, ty: &EntityTypeName) -> PyResult<Bound<'py, PyAny>> {
+    let namespace = PyTuple::new(class.py(), ty.namespace_components().collect::<Vec<_>>())?;
+    class.call1((ty.basename(), namespace))
+}
+
+fn schema_entity_types<'py, 'a>(
+    class: &Bound<'py, PyAny>,
+    types: impl Iterator<Item = &'a EntityTypeName>,
+) -> PyResult<Bound<'py, PyFrozenSet>> {
+    let mut result = PyFrozenSetBuilder::new(class.py())?;
+    for ty in types {
+        result.add(schema_entity_type(class, ty)?)?;
+    }
+    Ok(result.finalize())
+}
+
 impl PySchema {
     /// Compile `fragment` into the validated `Schema` and build the handle,
     /// keeping the fragment for `__str__`. Compilation errors (e.g. an
@@ -1541,6 +1557,62 @@ impl PySchema {
             Ok(fragment) => Self::from_fragment(fragment),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         })
+    }
+
+    /// Return all declared entity types, including external types, as a `frozenset` of `cedarpy.pst.EntityType`.
+    fn entity_types<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyFrozenSet>> {
+        let class = py.import("cedarpy.pst")?.getattr("EntityType")?;
+        schema_entity_types(&class, self.inner.entity_types())
+    }
+
+    /// Return all declared actions, including external actions, as a `frozenset` of `cedarpy.pst.EntityUid`.
+    fn actions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyFrozenSet>> {
+        let pst = py.import("cedarpy.pst")?;
+        let entity_type = pst.getattr("EntityType")?;
+        let entity_uid = pst.getattr("EntityUid")?;
+        let mut result = PyFrozenSetBuilder::new(py)?;
+        for action in self.inner.actions() {
+            let ty = schema_entity_type(&entity_type, action.type_name())?;
+            result.add(entity_uid.call1((ty, action.id().unescaped()))?)?;
+        }
+        Ok(result.finalize())
+    }
+
+    /// Return the action's declared resource types as a `frozenset` of `cedarpy.pst.EntityType`.
+    /// Return `None` if the action is absent. External actions and actions without resource types
+    /// return an empty `frozenset`.
+    ///
+    /// :param action: a `cedarpy.pst.EntityUid`, not a Cedar string.
+    /// :raises TypeError: if `action` is not an `EntityUid` with an `EntityType` and a string id.
+    /// :raises ValueError: if a type name component is not a Cedar identifier.
+    fn resources_for_action<'py>(
+        &self,
+        py: Python<'py>,
+        action: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyFrozenSet>>> {
+        let pst = py.import("cedarpy.pst")?;
+        if !action.is_instance(&pst.getattr("EntityUid")?)? {
+            return Err(read_error("EntityUid", &node_kind(action)?));
+        }
+        let entity_type = pst.getattr("EntityType")?;
+        let ty = action.getattr("type")?;
+        if !ty.is_instance(&entity_type)? {
+            return Err(read_error("EntityType", &node_kind(&ty)?));
+        }
+        let mut components: Vec<String> = ty.getattr("namespace")?.extract()?;
+        components.push(ty.getattr("basename")?.extract()?);
+        // A separator inside a component would silently turn it into a different PST type.
+        if components.iter().any(|s| s.contains("::")) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "an entity type name component cannot contain `::`",
+            ));
+        }
+        let ty = EntityTypeName::from_str(&components.join("::")).map_err(pst_construction_error)?;
+        let id: String = action.getattr("id")?.extract()?;
+        let uid = EntityUid::from_type_name_and_id(ty, EntityId::new(id));
+        self.inner.resources_for_action(&uid)
+            .map(|types| schema_entity_types(&entity_type, types))
+            .transpose()
     }
 
     /// The schema rendered to Cedar schema syntax (suitable for

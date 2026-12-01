@@ -201,6 +201,19 @@ When a `Schema` handle is used,
 the authorization response sets `metrics["schema_pre_parsed"]` to `1`
 (vs. `0` when a string is parsed on the fly).
 
+Use the same handle to inspect the schema without parsing it again:
+
+```python
+entity_types = schema.entity_types()  # frozenset of cedarpy.pst.EntityType
+for action in schema.actions():        # frozenset of cedarpy.pst.EntityUid
+    resource_types = schema.resources_for_action(action)
+```
+
+Both `entity_types()` and `actions()` include external declarations. `resources_for_action()`
+returns the resource types the schema declares for that action. An empty `frozenset` means
+no resource types are declared here, including when the action is external. `None` means
+the action is not in the schema. This lookup does not authorize a request.
+
 ### Calling cedarpy from threads and asyncio
 
 By default, a cedarpy call holds the GIL until it returns, so no other Python thread runs during it.
