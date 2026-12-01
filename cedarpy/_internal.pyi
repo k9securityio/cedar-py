@@ -165,6 +165,10 @@ class PolicySet:
     def __repr__(self) -> str: ...
 
 
+class PartialEntities:
+    def __init__(self, json_string: str) -> None: ...
+
+
 class Entities:
     """An opaque, reusable handle wrapping a parsed Cedar entity set.
 
@@ -312,6 +316,46 @@ def policies_from_json_str(s: str) -> str: ...
 
 
 def policies_to_pst(s: str) -> "cedarpy.pst.PolicySet": ...
+
+
+def is_authorized_tpe(
+    request: Dict[str, Any],
+    policies: Union[str, PolicySet],
+    entities: Union[str, Entities, PartialEntities],
+    schema: Union[str, "Schema"],
+    verbose: Optional[bool] = ...,
+) -> "cedarpy.TpeAuthzResult":
+    """Evaluate a request whose principal or resource is known only by type.
+
+    Cedar's experimental ``tpe`` feature may change in any release.
+    ``request`` holds ``principal``, ``action``, and ``resource``, each a
+    Cedar uid string, a ``{"type", "id"}`` dict, or (principal and resource
+    only) a bare type name or a ``{"type"}`` dict. ``context`` is JSON text;
+    absent or ``None`` means unknown.
+    ``residual_policy_set`` holds all reduced policies, not the originals.
+    ``residual_policies`` holds only undecided policies as ``cedarpy.pst`` nodes.
+    Raises ``ValueError`` if a required request field is missing or ``None``,
+    or on input Cedar cannot resolve.
+    """
+    ...
+
+
+class _TpeState:
+    """Parsed inputs retained by ``TpeAuthzResult`` for Cedar's consistency checks."""
+
+    def reauthorize(
+        self,
+        request: dict,
+        concrete_entities: str | Entities | None,
+        verbose: bool,
+    ) -> str:
+        """Return Cedar's concrete authorization response as JSON text.
+
+        If the original context was known, an omitted context reuses it and an
+        explicit one, including ``{}``, must equal it. If it was unknown, an
+        omitted context means ``{}``.
+        """
+        ...
 
 
 def validate_policies(policies: str, schema: Union[str, "Schema"], *, release_gil: bool = ...) -> str: ...
