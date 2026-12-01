@@ -717,18 +717,21 @@ def is_authorized_tpe(request: dict,
         ``validate_policies`` to find it), or if Cedar cannot resolve the inputs.
     :returns: A ``TpeAuthzResult`` with typed residuals for undecided policies.
     """
-    for key in ("principal", "action", "resource"):
-        if request.get(key) is None:
-            raise ValueError(f"TPE requires request field '{key}'")
+    # Build a new dict so the caller's request is never modified. The extension
+    # raises ValueError for a missing or None principal, action, or resource.
+    request_local = {
+        key: _normalize_tpe_euid(request[key])
+        for key in ("principal", "action", "resource")
+        if request.get(key) is not None
+    }
     context = request.get("context")
+    if context is not None:
+        request_local["context"] = json.dumps(context) if isinstance(context, dict) else context
     return _internal.is_authorized_tpe(
-        _normalize_tpe_euid(request["principal"]),
-        _normalize_tpe_euid(request["action"]),
-        _normalize_tpe_euid(request["resource"]),
+        request_local,
         policies,
         _normalize_tpe_entities(entities),
         _internal_schema_required(schema),
-        json.dumps(context) if isinstance(context, dict) else context,
         verbose,
     )
 

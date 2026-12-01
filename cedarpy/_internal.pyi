@@ -319,21 +319,23 @@ def policies_to_pst(s: str) -> "cedarpy.pst.PolicySet": ...
 
 
 def is_authorized_tpe(
-    principal: str | dict,
-    action: str | dict,
-    resource: str | dict,
-    policies: str | "PolicySet",
-    entities: str | "Entities" | "PartialEntities",
-    schema: str | "Schema",
-    context: str | None = ...,
-    verbose: bool | None = ...,
+    request: Dict[str, Any],
+    policies: Union[str, PolicySet],
+    entities: Union[str, Entities, PartialEntities],
+    schema: Union[str, "Schema"],
+    verbose: Optional[bool] = ...,
 ) -> "cedarpy.TpeAuthzResult":
     """Evaluate a request whose principal or resource is known only by type.
 
     Cedar's experimental ``tpe`` feature may change in any release.
+    ``request`` holds ``principal``, ``action``, and ``resource``, each a
+    Cedar uid string, a ``{"type", "id"}`` dict, or (principal and resource
+    only) a bare type name or a ``{"type"}`` dict. ``context`` is JSON text;
+    absent or ``None`` means unknown.
     ``residual_policy_set`` holds all reduced policies, not the originals.
     ``residual_policies`` holds only undecided policies as ``cedarpy.pst`` nodes.
-    ``context`` is JSON text, or ``None`` for an unknown context. Raises ``ValueError`` on input Cedar cannot resolve.
+    Raises ``ValueError`` if a required request field is missing or ``None``,
+    or on input Cedar cannot resolve.
     """
     ...
 

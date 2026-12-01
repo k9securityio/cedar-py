@@ -715,26 +715,38 @@ fn tpe_prepare(
 /// unknowns leave undecided. This is separate from is_authorized_partial. It
 /// does not call that function or change it, and its response shape differs.
 ///
-/// :raises ValueError: on input Cedar cannot resolve, including a request that
-///     the schema does not permit and a residual whose expression nesting
-///     exceeds 100 levels.
+/// `request` holds `principal`, `action`, `resource`, and an optional
+/// `context` as JSON text. An absent or `None` context is unknown.
+///
+/// :raises ValueError: on input Cedar cannot resolve, including a missing or
+///     `None` principal, action, or resource, a request that the schema does
+///     not permit, and a residual whose expression nesting exceeds 100 levels.
 #[pyfunction]
-#[pyo3(signature = (principal, action, resource, policies, entities, schema, context = None, verbose = false))]
-#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (request, policies, entities, schema, verbose = false))]
 fn is_authorized_tpe(
     py: Python<'_>,
-    principal: &Bound<'_, PyAny>,
-    action: &Bound<'_, PyAny>,
-    resource: &Bound<'_, PyAny>,
+    request: &Bound<'_, PyDict>,
     policies: PoliciesArg,
     entities: TpeEntitiesArg,
     schema: SchemaArg,
-    context: Option<String>,
     verbose: Option<bool>,
 ) -> PyResult<Py<PyAny>> {
     let verbose = verbose.unwrap_or(false);
+    // A key that is absent and a key set to `None` mean the same thing.
+    let field = |key: &str| -> PyResult<Option<Bound<'_, PyAny>>> {
+        Ok(request.get_item(key)?.filter(|v| !v.is_none()))
+    };
+    let required = |key: &str| -> PyResult<Bound<'_, PyAny>> {
+        field(key)?.ok_or_else(|| pyo3::exceptions::PyValueError::new_err(
+            format!("is_authorized_tpe requires request field '{key}'"),
+        ))
+    };
+    let principal = required("principal")?;
+    let action = required("action")?;
+    let resource = required("resource")?;
+    let context: Option<String> = field("context")?.map(|v| v.extract()).transpose()?;
     let (state, build_request_duration) = tpe_prepare(
-        principal, action, resource, policies, entities, schema, context.as_deref(),
+        &principal, &action, &resource, policies, entities, schema, context.as_deref(),
     )?;
 
     let t_tpe = Instant::now();
