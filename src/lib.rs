@@ -645,7 +645,7 @@ fn tpe_prepare(
     let schema = match schema {
         SchemaArg::Handle(handle) => Arc::clone(&handle.get().inner),
         SchemaArg::Source(s) => Arc::new(parse_schema_arg(Some(&s))?.ok_or_else(||
-            pyo3::exceptions::PyValueError::new_err("tpe_authorize requires a non-empty schema"))?),
+            pyo3::exceptions::PyValueError::new_err("is_authorized_tpe requires a non-empty schema"))?),
     };
     let policy_set = match policies {
         PoliciesArg::Handle(handle) => Arc::clone(&handle.get().inner),
@@ -721,7 +721,7 @@ fn tpe_prepare(
 #[pyfunction]
 #[pyo3(signature = (principal, action, resource, policies, entities, schema, context = None, verbose = false))]
 #[allow(clippy::too_many_arguments)]
-fn tpe_authorize(
+fn is_authorized_tpe(
     py: Python<'_>,
     principal: &Bound<'_, PyAny>,
     action: &Bound<'_, PyAny>,
@@ -742,7 +742,7 @@ fn tpe_authorize(
     let tpe_duration = t_tpe.elapsed();
 
     if verbose {
-        println!("tpe_authorize decision: {:?}", response.decision());
+        println!("is_authorized_tpe decision: {:?}", response.decision());
     }
 
     let cedarpy = PyModule::import(py, "cedarpy")?;
@@ -825,7 +825,7 @@ impl TpeState {
             Some(arg) => arg.into_shared(&self.schema)?,
             None => self.concrete_entities.clone().ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err(
-                    "reauthorize needs concrete entities: the tpe_authorize call it came from ran \
+                    "reauthorize needs concrete entities: the is_authorized_tpe call it came from ran \
                      against a partial entity document, so pass entities=... to reauthorize",
                 )
             })?,
@@ -2501,7 +2501,7 @@ fn _internal(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(policies_to_json_str, m)?)?;
     m.add_function(wrap_pyfunction!(policies_from_json_str, m)?)?;
     m.add_function(wrap_pyfunction!(policies_to_pst, m)?)?;
-    m.add_function(wrap_pyfunction!(tpe_authorize, m)?)?;
+    m.add_function(wrap_pyfunction!(is_authorized_tpe, m)?)?;
     m.add_class::<TpeState>()?;
     m.add_function(wrap_pyfunction!(validate_policies, m)?)?;
     Ok(())

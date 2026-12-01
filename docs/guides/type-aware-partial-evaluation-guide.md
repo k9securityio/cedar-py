@@ -29,11 +29,12 @@ assert result.reauthorize(concrete, entities=docs).decision == Decision.Allow
 
 ## Known and unknown inputs
 
-- Pass a concrete uid as a Cedar string or a dict such as `{"type": "Doc", "id": "d1"}`. For a principal or resource with an unknown id, pass `"Doc"`, `pst.EntityType("Doc")`, or `{"type": "Doc"}`.
-- Omitting `context` or passing `None` leaves the context unknown. `{}` means a known empty context and must satisfy the action's schema.
+- `request` requires `principal`, `action`, and `resource`. A missing or `None` value raises `ValueError`.
+- Pass a concrete uid as a Cedar string or a dict such as `{"type": "Doc", "id": "d1"}`. For a `principal` or `resource` with an unknown id, pass `"Doc"`, `pst.EntityType("Doc")`, or `{"type": "Doc"}`. The `action` must be a concrete uid.
+- Omitting `context` from `request`, or setting it to `None`, leaves the context unknown. `{}` means a known empty context and must satisfy the action's schema.
 - `policies`, `entities`, and `schema` accept the usual text or pre-parsed handles. To supply partial entity data, pass a `PartialEntities.from_json(...)` document instead of a concrete entity set. Within an entity, omitting `attrs`, `parents`, or `tags` leaves that whole field unknown. A listed parent cannot itself have unknown parents.
 
-Policies that do not validate against the schema raise `ValueError`. Full authorization with `is_authorized` can still evaluate those policies.
+TPE requires every policy to validate against the schema. If any one policy fails, the whole call raises `ValueError` ("policy failed to validate against the schema"). `validate_policies` reports which policy failed. `is_authorized` can still evaluate the same policies.
 
 ## Read the result
 
@@ -56,8 +57,8 @@ Re-evaluation still reaches the right decision, but two things differ from a ful
 
 ## Reauthorize with concrete data
 
-`result.reauthorize(request, entities=...)` returns an `AuthzResult`. The result's native state owns the parsed inputs. If the original entities were concrete, you can reuse them by omitting `entities`. If you supplied `PartialEntities`, pass concrete entities.
+`result.reauthorize(request, entities=...)` returns an `AuthzResult`. It re-runs TPE on the inputs the original call parsed, so nothing is parsed again, but each call pays for a TPE run. If the original entities were concrete, you can reuse them by omitting `entities`. If you supplied `PartialEntities`, pass concrete entities.
 
-Omit `context` from the concrete request to reuse a known context. An explicit `{}` means empty and is checked as supplied. Cedar checks the concrete inputs against the schema and the original partial inputs before evaluating the reduced policies. A contradiction, such as changing a known context to a different value, raises `ValueError`.
+If the original context was known, omit `context` from the concrete request to reuse it. An explicit `context`, including `{}`, must then equal the known one. If the original context was unknown, pass any context the schema accepts; omitting it means `{}`. Cedar checks the concrete inputs against the schema and the original partial inputs before evaluating the reduced policies. A contradiction, such as changing a known context to a different value, raises `ValueError`.
 
 Calling `is_authorized` directly with `result.residual_policy_set` skips these consistency checks. Use that path only if you enforce the original constraints yourself.

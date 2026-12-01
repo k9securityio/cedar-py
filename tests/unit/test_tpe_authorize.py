@@ -555,6 +555,15 @@ class TestPartialEntities(unittest.TestCase):
         decided = result.reauthorize(request, entities=_doc("d1", "active"))
         self.assertEqual(decided.decision, Decision.Allow)
 
+    def test_reauthorize_rejects_partial_entities(self):
+        result = is_authorized_tpe(
+            _request(resource='Doc::"d1"'),
+            POLICIES, PartialEntities.from_json(PARTIAL_ENTITIES), SCHEMA,
+        )
+        request = {"principal": 'User::"alice"', "action": 'Action::"view"', "resource": 'Doc::"d1"'}
+        with self.assertRaisesRegex(TypeError, "needs concrete entities, not PartialEntities"):
+            result.reauthorize(request, entities=PartialEntities.from_json(PARTIAL_ENTITIES))
+
     def test_from_json_accepts_text_as_well_as_data(self):
         as_text = PartialEntities.from_json('[{"uid": {"type": "Doc", "id": "d1"}, "parents": []}]')
         self.assertEqual(as_text, PartialEntities.from_json(PARTIAL_ENTITIES))

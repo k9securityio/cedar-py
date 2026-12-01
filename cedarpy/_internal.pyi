@@ -318,7 +318,7 @@ def policies_from_json_str(s: str) -> str: ...
 def policies_to_pst(s: str) -> "cedarpy.pst.PolicySet": ...
 
 
-def tpe_authorize(
+def is_authorized_tpe(
     principal: str | dict,
     action: str | dict,
     resource: str | dict,
@@ -349,8 +349,9 @@ class _TpeState:
     ) -> str:
         """Return Cedar's concrete authorization response as JSON text.
 
-        An omitted context reuses the original context if known. An explicit
-        context, including an empty one, must agree with the partial request.
+        If the original context was known, an omitted context reuses it and an
+        explicit one, including ``{}``, must equal it. If it was unknown, an
+        omitted context means ``{}``.
         """
         ...
 

@@ -181,16 +181,25 @@ class TpeAuthzResult:
                     request: dict,
                     entities: str | list[dict] | Entities | None = None,
                     verbose: bool = False) -> "AuthzResult":
-        """Re-run TPE with the saved partial inputs, then authorize a concrete request.
+        """Re-run TPE on the inputs the original call parsed, then authorize a concrete request.
 
         :param request: A concrete request in the form ``is_authorized`` accepts.
-            Omitting context reuses the initial context if known. An explicit
-            empty context is checked as supplied.
+            If the original context was known, omit ``context`` to reuse it. An
+            explicit ``context``, including ``{}``, must then equal the known
+            one. If the original context was unknown, any context the schema
+            accepts is allowed, and omitting it means ``{}``.
         :param entities: Concrete entities. Defaults to the original entities
             unless they were ``PartialEntities``, in which case this is required.
-        :raises ValueError: if the concrete inputs contradict the partial ones.
+        :raises TypeError: if ``entities`` is a ``PartialEntities`` document.
+        :raises ValueError: if the concrete inputs contradict the partial ones,
+            or ``entities`` is omitted after a call with ``PartialEntities``.
         :returns: An ``AuthzResult``.
         """
+        if isinstance(entities, PartialEntities):
+            raise TypeError(
+                "reauthorize needs concrete entities, not PartialEntities; pass "
+                "JSON text, a list of entity dicts, or an Entities handle"
+            )
         concrete = request.copy()
         context = concrete.get("context")
         if isinstance(context, dict):
@@ -689,6 +698,10 @@ def is_authorized_tpe(request: dict,
     Experimental: Cedar's ``tpe`` feature is outside its semver guarantee and
     may change in any release, including minor releases.
 
+    TPE treats an entity missing from ``entities`` as unknown, while
+    ``is_authorized`` treats it as an entity with no attributes or parents.
+    So a request with concrete ids can still return ``Decision.NoDecision``.
+
     :param request: Requires ``principal``, ``action`` and ``resource``. The
         action must be a concrete uid. Principal and resource can each be a
         concrete uid or just a type (bare name, ``pst.EntityType``, or a dict
@@ -699,17 +712,16 @@ def is_authorized_tpe(request: dict,
         handle. Use ``PartialEntities`` for unknown attributes, parents, or tags.
     :param schema: Required schema as text, JSON dict, or a ``Schema`` handle.
     :param verbose: Enable verbose logging.
-    :raises ValueError: if a required field is missing, any policy fails
-        schema validation, or Cedar cannot resolve the inputs.
+    :raises ValueError: if ``principal``, ``action`` or ``resource`` is
+        missing or ``None``, if any one policy fails schema validation (use
+        ``validate_policies`` to find it), or if Cedar cannot resolve the inputs.
     :returns: A ``TpeAuthzResult`` with typed residuals for undecided policies.
-        Unlike concrete authorization, TPE treats a missing entity as unknown.
-        Even concrete ids can therefore produce ``Decision.NoDecision``.
     """
     for key in ("principal", "action", "resource"):
         if request.get(key) is None:
             raise ValueError(f"TPE requires request field '{key}'")
     context = request.get("context")
-    return _internal.tpe_authorize(
+    return _internal.is_authorized_tpe(
         _normalize_tpe_euid(request["principal"]),
         _normalize_tpe_euid(request["action"]),
         _normalize_tpe_euid(request["resource"]),
