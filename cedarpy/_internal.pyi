@@ -1,7 +1,7 @@
 """Type stubs for cedarpy's Rust extension. Prefer the public wrappers in
 ``cedarpy`` (e.g. ``cedarpy.is_authorized``); do not import ``_internal`` directly.
 """
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, TypeVar, Union
 
 import cedarpy.pst
 
@@ -285,7 +285,10 @@ def is_authorized(
     entities: Union[str, Entities],
     schema: Union[str, "Schema", None] = ...,
     verbose: Optional[bool] = ...,
-) -> str: ...
+) -> str:
+    """Accept a Cedar string, a ``{type, id}`` dict, or a ``pst.EntityUid`` for
+    each UID. The native binding takes ``context`` as JSON text."""
+    ...
 
 
 def is_authorized_batch(
@@ -294,11 +297,17 @@ def is_authorized_batch(
     entities: Union[str, Entities],
     schema: Union[str, "Schema", None] = ...,
     verbose: Optional[bool] = ...,
-) -> List[str]: ...
+) -> List[str]:
+    """Accept the same UID and context forms as ``is_authorized``."""
+    ...
+
+
+# Dict is invariant. A request whose values are all strings is valid too.
+_PartialRequestValue = TypeVar("_PartialRequestValue", bound=Union[str, cedarpy.pst.EntityUid, None])
 
 
 def is_authorized_partial(
-    request: Dict[str, Optional[str]],
+    request: Dict[str, _PartialRequestValue],
     policies: Union[str, PolicySet],
     entities: Union[str, Entities],
     schema: Union[str, "Schema", None] = ...,
@@ -329,8 +338,9 @@ def is_authorized_tpe(
 
     Cedar's experimental ``tpe`` feature may change in any release.
     ``request`` holds ``principal``, ``action``, and ``resource``, each a
-    Cedar uid string, a ``{"type", "id"}`` dict, or (principal and resource
-    only) a bare type name or a ``{"type"}`` dict. ``context`` is JSON text;
+    Cedar uid string, a ``{"type", "id"}`` dict, or a ``pst.EntityUid``.
+    Principal and resource also accept a bare type name, a ``pst.EntityType``,
+    or a ``{"type"}`` dict for an unknown id. ``context`` is JSON text;
     absent or ``None`` means unknown.
     ``residual_policy_set`` holds all reduced policies, not the originals.
     ``residual_policies`` holds only undecided policies as ``cedarpy.pst`` nodes.
@@ -351,6 +361,7 @@ class _TpeState:
     ) -> str:
         """Return Cedar's concrete authorization response as JSON text.
 
+        All three UIDs must be concrete, in any form ``is_authorized`` accepts.
         If the original context was known, an omitted context reuses it and an
         explicit one, including ``{}``, must equal it. If it was unknown, an
         omitted context means ``{}``.
