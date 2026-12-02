@@ -5,7 +5,7 @@
 ## Authorize a document once its id is known
 
 ```python
-from cedarpy import Decision, is_authorized_tpe
+from cedarpy import Decision, is_authorized_tpe, pst
 
 schema = """
     entity User;
@@ -22,7 +22,7 @@ result = is_authorized_tpe(request, policies, [], schema)
 assert result.decision == Decision.NoDecision
 assert result.permits.residual_ids == ("policy0",)
 
-concrete = {**request, "resource": 'Doc::"d1"'}
+concrete = {**request, "resource": pst.EntityUid(pst.EntityType("Doc"), "d1")}
 docs = [{"uid": {"type": "Doc", "id": "d1"}, "attrs": {"status": "active"}, "parents": []}]
 assert result.reauthorize(concrete, entities=docs).decision == Decision.Allow
 ```
@@ -30,7 +30,8 @@ assert result.reauthorize(concrete, entities=docs).decision == Decision.Allow
 ## Known and unknown inputs
 
 - `request` requires `principal`, `action`, and `resource`. A missing or `None` value raises `ValueError`.
-- Pass a concrete uid as a Cedar string or a dict such as `{"type": "Doc", "id": "d1"}`. For a `principal` or `resource` with an unknown id, pass `"Doc"`, `pst.EntityType("Doc")`, or `{"type": "Doc"}`. The `action` must be a concrete uid.
+- Pass a concrete UID as a `pst.EntityUid`, a Cedar string, or a dict such as `{"type": "Doc", "id": "d1"}`. Use the same forms for `result.reauthorize`.
+- For a `principal` or `resource` with an unknown id, pass `"Doc"`, `pst.EntityType("Doc")`, or `{"type": "Doc"}`. The `action` must be concrete.
 - Omitting `context` from `request`, or setting it to `None`, leaves the context unknown. `{}` means a known empty context and must satisfy the action's schema.
 - `policies`, `entities`, and `schema` accept the usual text or pre-parsed handles. To supply partial entity data, pass a `PartialEntities.from_json(...)` document instead of a concrete entity set. Within an entity, omitting `attrs`, `parents`, or `tags` leaves that whole field unknown. A listed parent cannot itself have unknown parents.
 

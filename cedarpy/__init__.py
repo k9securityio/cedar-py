@@ -183,11 +183,13 @@ class TpeAuthzResult:
                     verbose: bool = False) -> "AuthzResult":
         """Re-run TPE on the inputs the original call parsed, then authorize a concrete request.
 
-        :param request: A concrete request in the form ``is_authorized`` accepts.
-            If the original context was known, omit ``context`` to reuse it. An
-            explicit ``context``, including ``{}``, must then equal the known
-            one. If the original context was unknown, any context the schema
-            accepts is allowed, and omitting it means ``{}``.
+        :param request: A concrete request in the form ``is_authorized`` accepts,
+            including ``pst.EntityUid`` for any of the three UIDs. A type
+            without an id is not a concrete UID. If the original context was
+            known, omit ``context`` to reuse it. An explicit ``context``,
+            including ``{}``, must then equal the known context. If the original
+            context was unknown, any context the schema accepts is allowed,
+            and omitting it means ``{}``.
         :param entities: Concrete entities. Defaults to the original entities
             unless they were ``PartialEntities``, in which case this is required.
         :raises TypeError: if ``entities`` is a ``PartialEntities`` document.
@@ -349,11 +351,9 @@ def is_authorized(request: dict,
     """Evaluate whether the request is authorized given the parameters.
 
     :param request is a Cedar-style request object containing a principal, action, resource, and (optional) context.
-    Each of ``principal``, ``action``, ``resource`` may be either a Cedar surface-syntax string
-    (e.g. ``'User::"alice"'``) or a structured dict with ``type`` and ``id`` keys
-    (e.g. ``{"type": "User", "id": "alice"}``). The dict form sidesteps Cedar's surface-syntax
-    constraints and is required for entity ids containing characters Cedar's parser rejects as
-    "needs to be normalized" (e.g. embedded newlines). It mirrors cedar-java's ``JsonEUID`` form.
+    Each UID may be a ``cedarpy.pst.EntityUid``, a Cedar string (e.g. ``'User::"alice"'``),
+    or a dict (e.g. ``{"type": "User", "id": "alice"}``). The typed and dict forms
+    preserve the raw id, including embedded newlines.
     ``context`` may be a dict (preferred) or a string.
     :param policies the Cedar policies, as either a str containing all the policies in the PolicySet
     or a pre-parsed ``PolicySet`` handle (``PolicySet.from_str(...)``). Reusing a handle across calls
@@ -385,10 +385,7 @@ def is_authorized_batch(requests: List[dict],
     independently and results in an AuthzResult per request.
 
     :param requests is list of Cedar-style request objects containing a principal, action, resource, and (optional) context.
-    Each of ``principal``, ``action``, ``resource`` may be either a Cedar surface-syntax string
-    (e.g. ``'User::"alice"'``) or a structured dict with ``type`` and ``id`` keys
-    (e.g. ``{"type": "User", "id": "alice"}``). See ``is_authorized`` for details. ``context`` may
-    be a dict (preferred) or a string.
+    Each UID accepts the same forms as ``is_authorized``. ``context`` may be a dict or a string.
     :param policies the Cedar policies, as either a str containing all the policies in the PolicySet
     or a pre-parsed ``PolicySet`` handle (``PolicySet.from_str(...)``). Reusing a handle across calls
     avoids re-parsing the policies on every call; see the ``PolicySet`` class for details.
@@ -605,7 +602,7 @@ def is_authorized_partial(request: dict,
         values is not a guarantee that those values are well-typed.
 
     :param request is a Cedar-style request object containing a principal, action, resource, and (optional) context;
-    context may be a dict (preferred) or a string.
+    a known UID may be a Cedar string or a ``cedarpy.pst.EntityUid``. Context may be a dict or a string.
     Unlike is_authorized (which defaults an absent context to empty),
     an absent or None context here is treated as unknown and will residualize;
     pass context={} for an explicitly empty context.
@@ -655,14 +652,6 @@ def is_authorized_partial(request: dict,
 _TpeEntities = str | list[dict] | Entities | PartialEntities
 
 
-def _normalize_tpe_euid(value: str | dict | pst.EntityType) -> str | dict:
-    """A `pst.EntityType` names a type whose id is unknown. Pass it on in the
-    dict form Rust reads, which carries `type` and an optional `id`."""
-    if isinstance(value, pst.EntityType):
-        return {"type": str(value)}
-    return value
-
-
 def _internal_entities(entities: str | list[dict] | Entities) -> str | _internal.Entities:
     """Narrow the public entities forms to what the extension accepts.
 
@@ -703,10 +692,11 @@ def is_authorized_tpe(request: dict,
     So a request with concrete ids can still return ``Decision.NoDecision``.
 
     :param request: Requires ``principal``, ``action`` and ``resource``. The
-        action must be a concrete uid. Principal and resource can each be a
-        concrete uid or just a type (bare name, ``pst.EntityType``, or a dict
-        containing only ``type``). Omit ``context`` if it is unknown. Pass
-        ``{}`` if it is known and empty.
+        action must be a concrete UID. For any concrete UID, pass a Cedar
+        string, a dict with ``type`` and ``id``, or a ``pst.EntityUid``.
+        For a principal or resource with an unknown id, pass a bare type name,
+        a ``pst.EntityType``, or a dict with only ``type``. Omit ``context`` if
+        it is unknown. Pass ``{}`` if it is known and empty.
     :param policies: Policy text or a ``PolicySet`` handle.
     :param entities: Concrete entities as JSON text, a list, or an ``Entities``
         handle. Use ``PartialEntities`` for unknown attributes, parents, or tags.
@@ -717,16 +707,12 @@ def is_authorized_tpe(request: dict,
         ``validate_policies`` to find it), or if Cedar cannot resolve the inputs.
     :returns: A ``TpeAuthzResult`` with typed residuals for undecided policies.
     """
-    # Build a new dict so the caller's request is never modified. The extension
-    # raises ValueError for a missing or None principal, action, or resource.
-    request_local = {
-        key: _normalize_tpe_euid(request[key])
-        for key in ("principal", "action", "resource")
-        if request.get(key) is not None
-    }
+    # The extension accepts the UID objects directly. Only dict context needs
+    # conversion; don't mutate the caller's request.
+    request_local = request
     context = request.get("context")
-    if context is not None:
-        request_local["context"] = json.dumps(context) if isinstance(context, dict) else context
+    if isinstance(context, dict):
+        request_local = {**request, "context": json.dumps(context)}
     return _internal.is_authorized_tpe(
         request_local,
         policies,
