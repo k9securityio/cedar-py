@@ -387,6 +387,19 @@ class TestErroringResiduals(unittest.TestCase):
         self.assertEqual(result.permits.error_ids, ("policy0",))
         self.assertEqual(result.residual_policies, {})
 
+    def test_filter_preserves_error_nodes_in_both_effects(self):
+        policies = ERROR_ON_THE_RIGHT + ERROR_ON_THE_LEFT.replace("permit(", "forbid(")
+        result = is_authorized_tpe(
+            _request(principal="User", resource='Doc::"d1"'), policies, COUNTER_DOC, COUNTER_SCHEMA
+        )
+        permits = result.residual_policy_set.to_pst(effect="permit").static_policies
+        forbids = result.residual_policy_set.to_pst(effect="forbid").static_policies
+        self.assertEqual(list(permits), ["policy0"])
+        self.assertEqual(permits["policy0"], result.residual_policies["policy0"])
+        self.assertIsInstance(permits["policy0"].clauses[0].expr.right, ResidualError)
+        self.assertEqual(list(forbids), ["policy1"])
+        self.assertIsInstance(forbids["policy1"].clauses[0].expr, ResidualError)
+
     def test_the_residual_policy_set_renders_text_that_does_not_parse(self):
         # cedar#2605: the known error renders as `error()`.
         text = str(self._residual().residual_policy_set)
