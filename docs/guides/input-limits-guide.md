@@ -13,12 +13,13 @@ The limits on this page turn that outcome into an error your code can handle.
 |---|---|---|---|
 | Policies, as Cedar text or Cedar JSON | Expression depth 128 | The Cedar engine, during parsing | Parse error |
 | `cedarpy.pst` nodes, in either conversion direction | Expression nesting 100 | cedarpy, during conversion | `ValueError` |
-| JSON documents: entities, context, JSON policies, JSON schemas | About 128 levels of JSON nesting | `serde_json`, during parsing | Parse error |
+| JSON documents: entities, context, JSON policies, JSON schemas | 128 levels of JSON nesting | `serde_json`, during parsing | Parse error, reported the way that input's other parse errors are |
 | Schemas in Cedar syntax | None | | See [Inputs without a limit](#inputs-without-a-limit) |
 | Entity parent chains | None | | See [Inputs without a limit](#inputs-without-a-limit) |
 
-Each limit may be raised in a later release. Lowering one would be a breaking change.
+The policy depth limit and the PST limit may be raised in a later release. Lowering one would be a breaking change.
 Treat each as a floor: a policy within the limit today stays within it.
+The JSON nesting limit belongs to `serde_json`, and cedarpy makes no promise about it.
 
 cedarpy has no setting to change these limits.
 
@@ -45,7 +46,9 @@ Every function that parses policies applies the limit and reports it the way it 
 | `is_authorized`, `is_authorized_batch`, `is_authorized_partial`, given policy text | returns `NoDecision` with the error in `diagnostics.errors` |
 | `validate_policies` | returns a failed `ValidationResult` with the error in `errors` |
 
-A `PolicySet` handle was checked when it was built, so passing a handle to an authorization function parses nothing and applies no limit.
+A `PolicySet` handle built by `from_str` or `from_json_str` was checked when it was built. Passing a handle to an authorization function parses nothing and applies no limit.
+
+`PolicySet.from_pst` applies the PST limit, not the policy depth limit. See [The PST conversion limit](#the-pst-conversion-limit).
 
 ### How depth is counted
 
@@ -56,7 +59,9 @@ The Cedar engine counts the depth of the whole policy, not only the nesting you 
 - **Each operand of a flat chain counts for one.** `a && b && c` is three levels deep, because Cedar represents it as `(a && b) && c`. The same holds for `||`, `+`, `-` and `*`.
 - **Each `when` and `unless` clause counts for one.** Cedar joins a policy's clauses into one conjunction.
 
-In practice the longest `&&` chain a policy can hold is 126 operands, and the deepest run of nested parentheses is 125.
+The longest `&&` or `||` chain a `when` clause can hold is 126 operands, and the deepest run of nested parentheses is 125.
+A chain nested inside another expression reaches the limit a few levels sooner: `1 == 1 + 1 + …` stops at about 123 operands.
+A policy can hold 126 `when` clauses or 125 `unless` clauses.
 
 ```python
 # 126 operands: parses
@@ -67,9 +72,9 @@ PolicySet.from_str("permit(principal, action, resource) when { " + " && ".join([
 # ValueError: expression depth 129 exceeds the configured limit of 128
 ```
 
-A set literal's elements are not a chain. `resource.tag in ["a", "b", …]` with a thousand elements is two levels deep.
+A set literal's elements are not a chain. `["a", "b", …].contains(resource.tag)` is the same depth with a thousand elements as with two.
 
-A policy that needs more than 126 conditions joined by `&&` can be split into several policies, or restructured around a set: `[…].contains(x)` and `x in […]` replace a long `||` chain.
+A policy that needs more than 126 conditions joined by `&&` can be split into several policies. A long `||` chain of equality tests can be restructured around a set: `[…].contains(x)` for values, and `x in […]` for entities.
 
 For reference, the deepest of the 5,485 policies in the Cedar project's fuzzing corpus (cedar-policy 4.15) has depth 18.
 
@@ -92,7 +97,10 @@ policies.to_pst()
 # ValueError: cedarpy: expression nesting exceeds the supported limit of 100 levels
 ```
 
-Every policy within the PST limit is also within the policy depth limit.
+A single expression within the PST limit is also within the policy depth limit.
+A policy can still exceed the depth limit through its number of `when` and `unless` clauses, which the PST limit does not count.
+`PolicySet.from_pst` accepts such a policy, and it authorizes, but the text `str()` renders for it does not parse with `PolicySet.from_str`.
+
 The [Policy Syntax Tree Guide](policy-syntax-tree-guide.md) covers the node types.
 
 ## The stack guarantee
@@ -100,14 +108,14 @@ The [Policy Syntax Tree Guide](policy-syntax-tree-guide.md) covers the node type
 cedarpy runs Cedar's parsing and loading with at least 4 MiB of stack, whatever stack the calling thread has.
 
 Parsing a policy at the depth limit needs up to about 2 MiB of stack.
-A thread may have less: `threading.stack_size()` can set a thread's stack as low as 32 KiB, and some platforms give worker threads 512 KiB or 1 MiB by default.
+A thread may have less: `threading.stack_size()` can set a thread's stack as low as 32 KiB. By default macOS gives a worker thread 512 KiB, Windows 1 MiB, and Linux with musl libc 128 KiB.
 When the calling thread has less than 4 MiB of stack left, cedarpy runs the work on a temporary 8 MiB stack on the same thread and releases it when the call returns.
-When the thread has enough, the work runs in place and the check costs one comparison. This is the usual case on Linux and in AWS Lambda, where threads have 8 MiB.
+When the thread has enough, the work runs in place and the check costs one comparison. This is the usual case on Linux with glibc and in AWS Lambda, where threads have 8 MiB.
 
 The guarantee covers policy parsing, policy formatting, schema parsing, entity loading and the engine's side of PST conversion.
 
 It does not cover the part of PST conversion that builds and reads Python objects, which runs on the calling thread's own stack.
-At the PST limit that part needs up to about 160 KiB.
+At the PST limit that part needs up to about 160 KiB (measured on Linux with CPython 3.14).
 Call `policies_to_pst`, `PolicySet.to_pst` and `PolicySet.from_pst` from a thread with at least 256 KiB of stack.
 
 ## Inputs without a limit
@@ -117,20 +125,26 @@ Cedar has no depth limit for two inputs, and cedarpy adds none:
 - **Schemas in Cedar syntax.** Record and set types nest: `{ a: { a: { … } } }` and `Set<Set<…>>`.
 - **Entity parent chains.** Loading entities walks each entity's ancestors.
 
-The stack guarantee applies to both, so realistic schemas and hierarchies load on any thread.
-Input far beyond realistic sizes still overflows the stack and ends the process.
-That takes a record type nested thousands of levels deep, or a parent chain thousands of entities long.
+The stack guarantee applies to both. cedarpy's tests load 100 nested record types, 200 nested set types and a parent chain of 2,000 entities on threads with 128 KiB and 256 KiB of stack.
+
+Deeper input overflows the stack. The process ends; no exception is raised.
+On macOS arm64 with cedar-policy 4.15 that happens at about 4,300 nested record types, about 9,900 nested set types, or a parent chain of about 15,000 entities.
+These figures depend on the platform, the engine version and the stack the call has. Do not rely on them as limits.
 
 Accept these inputs only from a source you trust, or bound them before calling cedarpy:
 
 - Build schemas from your application's own definitions, not from text a tenant or end user supplies.
-- Build the entity hierarchy from your own data stores, as the Cedar best practices recommend, and cap how deeply your application lets groups nest.
+- Build the entity hierarchy from your own data stores, and cap how deeply your application lets groups nest.
+
+If you must load a schema or entities from a source you do not trust, load them in a separate, sandboxed process.
+A stack overflow then ends that process, not your application, and the parent sees a signal exit it can treat as a rejected input.
+Give the child process a time limit and a memory limit as well, because cedarpy sets neither.
 
 Schemas in JSON are bounded by the JSON nesting limit, which is one reason to prefer the JSON form for a schema that did not come from your own code.
 
 ## Untrusted policy text
 
-With these limits, a policy of any nesting depth is safe to hand to cedarpy: it parses, or it is reported as an error.
+cedarpy returns a result or reports an error for policy text of any nesting depth.
 
-The limits bound depth, not size. cedarpy spends time and memory in proportion to the size of its input, and it has no size or time limit of its own.
+The limits bound depth, not size. The time and memory cedarpy spends grow with the size of its input, and it has no size or time limit of its own.
 An application that accepts policies from tenants or end users should still cap the length of the policy text it accepts.

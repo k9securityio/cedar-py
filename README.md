@@ -477,7 +477,7 @@ PolicySet.from_str(deep)
 # ValueError: expression depth 203 exceeds the configured limit of 128
 ```
 
-`is_authorized` returns `NoDecision` with the same error in `diagnostics.errors`. A flat chain counts one level per operand, so the longest `a && b && …` chain a policy can hold is 126 operands.
+`is_authorized` returns `NoDecision` with the error in `diagnostics.errors`. A flat chain counts one level per operand, so the longest `a && b && …` chain a policy can hold is 126 operands.
 
 See the [Input Limits Guide](docs/guides/input-limits-guide.md) for how depth is counted, the stack cedarpy guarantees for parsing, and the two inputs Cedar does not bound: schemas in Cedar syntax and entity parent chains.
 
