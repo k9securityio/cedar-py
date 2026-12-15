@@ -204,8 +204,9 @@ class TestParseDepthBoundary(unittest.TestCase):
     # The engine counts 3 levels for a policy's scope, so 125 levels of
     # nesting make a policy of depth 128.
     DEEPEST_PARENS = PARSE_DEPTH_LIMIT - 3
-    # A chain of n operators has n + 1 operands and depth n + 2.
-    LONGEST_AND_CHAIN = PARSE_DEPTH_LIMIT - 2
+    # A chain of n operands has depth n + 2, so the longest accepted chain has
+    # 126 operands. `shapes.policy("and_chain", n)` joins n + 1 operands.
+    LONGEST_AND_CHAIN = PARSE_DEPTH_LIMIT - 3
 
     def test_nesting_at_the_limit_parses(self):
         cedarpy.PolicySet.from_str(shapes.policy("parens", self.DEEPEST_PARENS))
