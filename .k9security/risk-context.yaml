@@ -184,15 +184,26 @@ accepted_risks:
       tenant-policy-author and end-user, through the consuming application
     scope: >-
       Resource use that grows linearly (or near-linearly) with input size
-      only. Does NOT cover stack exhaustion from deeply nested input
-      (cedarpy bounds PST conversion at MAX_EXPR_DEPTH = 100 because overflow
-      aborts the process), super-linear or exponential blowups in parsing,
-      validation or evaluation, panics, crashes, or memory corruption. Those
-      are scored on their merits.
+      only. Does NOT cover stack exhaustion from deeply nested input,
+      super-linear or exponential blowups in parsing, validation or
+      evaluation, panics, crashes, or memory corruption. Those are scored on
+      their merits. cedarpy bounds policy nesting because a stack overflow
+      aborts the process: policy text and JSON policies are parsed with an
+      expression depth limit of 128 (MAX_PARSE_DEPTH) and PST conversion is
+      limited to 100 levels (MAX_EXPR_DEPTH). Two inputs have no depth bound,
+      in Cedar or in cedarpy: schemas in Cedar syntax and entity parent
+      chains. The trust model has application-developers author the schema
+      and application-auth-and-data-layer supply the hierarchy, so neither is
+      attacker-controlled in the representative consumer.
     evidence: >-
-      No size or time checks on the public entry points in src/lib.rs; the
-      only input bound is MAX_EXPR_DEPTH (src/lib.rs). The consuming
-      application is responsible for limiting input size.
+      No size or time checks on the public entry points in src/lib.rs. The
+      input bounds are MAX_PARSE_DEPTH and MAX_EXPR_DEPTH (src/lib.rs); every
+      policy parse goes through parse_policy_set or parse_policy_set_json.
+      Engine parsing and loading run through on_guarded_stack, which
+      guarantees 4 MiB of stack. tests/unit/test_parse_limits.py covers each
+      entry point. docs/guides/input-limits-guide.md documents the limits and
+      the unbounded inputs. The consuming application is responsible for
+      limiting input size.
     rationale: >-
       cedarpy is a library; the application knows its own size budgets and
       enforces them before calling cedarpy.

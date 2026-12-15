@@ -258,13 +258,21 @@ class TestFormatPolicies(unittest.TestCase):
 
 class TestPstConversionOnASmallThread(unittest.TestCase):
     """Conversion to and from `cedarpy.pst` nodes at the PST limit (100) works
-    on a small thread."""
+    on a 256 KiB thread.
+
+    The converters build and read Python objects, so they run on the calling
+    thread's own stack, not on the stack cedarpy provides for engine work. At
+    the PST limit they need up to about 160 KiB (measured on Linux arm64 with
+    CPython 3.14; about 96 KiB on macOS arm64 with CPython 3.11), which is why
+    this uses a larger thread than the parsing tests."""
+
+    PST_STACK_KB = 256
 
     def test_to_pst_at_the_pst_limit(self):
         out = run_child("""
             handle = cedarpy.PolicySet.from_str(policy("set", 98))
             return len(handle.to_pst().static_policies)
-        """, SMALL_STACK_KB)
+        """, self.PST_STACK_KB)
         self.assertEqual("RESULT 1", out)
 
     def test_from_pst_at_the_pst_limit(self):
@@ -277,7 +285,7 @@ class TestPstConversionOnASmallThread(unittest.TestCase):
                                 resource=ScopeAny(), clauses=(When(expr),), annotations={})
             nodes = PolicySet(templates={}, static_policies={"policy0": template}, template_links=())
             return repr(cedarpy.PolicySet.from_pst(nodes))
-        """, SMALL_STACK_KB)
+        """, self.PST_STACK_KB)
         self.assertTrue(out.startswith("RESULT PolicySet"), out[:300])
 
 

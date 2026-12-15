@@ -374,6 +374,15 @@ fn build_literal<'py>(c: &PstClasses<'py>, literal: &pst::Literal) -> PyResult<P
 /// Maximum expression nesting depth converted between `cedar_policy::pst`
 /// expressions and `cedarpy.pst` nodes, enforced in both directions.
 ///
+/// Depth here is the number of nodes from the root of one expression. It does
+/// not include the policy's scope, and it is counted by cedarpy's converters,
+/// not by the engine. `MAX_PARSE_DEPTH` is the separate limit the engine
+/// applies to the whole policy when it parses text or JSON.
+///
+/// The converters recurse on the calling thread's own stack, because they
+/// build and read Python objects and so cannot run inside `on_guarded_stack`.
+/// At this limit they need up to about 160 KiB (Linux, CPython 3.14).
+///
 /// This limit is a behavioral contract: raising it later is backwards
 /// compatible; lowering it is a breaking change. 100 gives ~6x headroom over
 /// the deepest expression in the upstream fuzzer corpus (17 tree levels,
@@ -986,8 +995,9 @@ impl TpeState {
 
 /// Parse Cedar policy text into typed cedarpy.pst nodes.
 ///
-/// :raises ValueError: on unparseable policies, unmodelled syntax, or
-///     expression nesting deeper than 100 levels.
+/// :raises ValueError: on unparseable policies, a policy whose expression
+///     depth exceeds 128, unmodelled syntax, or expression nesting deeper than
+///     the 100 levels PST conversion supports.
 #[pyfunction]
 #[pyo3(signature = (s))]
 fn policies_to_pst(py: Python<'_>, s: String) -> PyResult<Py<PyAny>> {
@@ -1044,7 +1054,10 @@ impl PyPolicySet {
     ///     GIL. On free-threaded builds the call detaches from the interpreter,
     ///     so garbage collection and other stop-the-world events do not wait on
     ///     it.
-    /// :raises ValueError: if the policies cannot be parsed.
+    /// :raises ValueError: if the policies cannot be parsed, or a policy's
+    ///     expression depth exceeds 128. The engine counts the whole policy,
+    ///     including one level per operand of a flat `&&` chain; see
+    ///     `docs/guides/input-limits-guide.md`.
     #[staticmethod]
     #[pyo3(signature = (s, *, release_gil = false))]
     fn from_str(py: Python<'_>, s: &str, release_gil: bool) -> PyResult<Self> {
@@ -1066,7 +1079,9 @@ impl PyPolicySet {
     ///     GIL. On free-threaded builds the call detaches from the interpreter,
     ///     so garbage collection and other stop-the-world events do not wait on
     ///     it.
-    /// :raises ValueError: if the JSON policies cannot be parsed.
+    /// :raises ValueError: if the JSON policies cannot be parsed, or a
+    ///     policy's expression depth exceeds 128. The message includes the
+    ///     cause.
     #[staticmethod]
     #[pyo3(signature = (s, *, release_gil = false))]
     fn from_json_str(py: Python<'_>, s: &str, release_gil: bool) -> PyResult<Self> {
@@ -1135,7 +1150,8 @@ impl PyPolicySet {
     /// fragment policy's `@id` annotation (which Cedar treats as inert) is
     /// unaffected.
     ///
-    /// :raises ValueError: if `fragment` cannot be parsed.
+    /// :raises ValueError: if `fragment` cannot be parsed, or one of its
+    ///     policies has an expression depth over 128.
     fn with_added_str(&self, fragment: &str) -> PyResult<Self> {
         let added = parse_policy_set(fragment)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{:#}", e)))?;
