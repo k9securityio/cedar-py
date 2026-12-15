@@ -17,14 +17,13 @@ Two limits are involved, and they count differently:
 cedarpy also runs engine parsing with a guaranteed amount of stack, so a policy
 within the limit parses on a thread whose own stack is too small for it.
 """
+import itertools
 import os
 import signal
 import subprocess
 import sys
 import textwrap
 import unittest
-
-from parameterized import parameterized
 
 import cedarpy
 
@@ -123,26 +122,21 @@ class TestNestingFarPastTheLimit(unittest.TestCase):
     """Input nested thousands of levels deep is reported as an error by every
     entry point that parses policy text, on any thread."""
 
-    @parameterized.expand([
-        (f"{name}_{shape}_{stack_name}", call, rejected_as, shape, stack_kb)
-        for name, call, rejected_as in POLICY_TEXT_ENTRY_POINTS
-        for shape in ("parens", "if_else")
-        for stack_name, stack_kb in STACKS
-    ])
-    def test_policy_text(self, _name, call, rejected_as, shape, stack_kb):
-        out = run_child(f"p = policy({shape!r}, {FAR_PAST_THE_LIMIT})\n{call}", stack_kb)
-        self.assertTrue(out.startswith(rejected_as), out[:300])
-        self.assertIn(shapes.LIMIT_MESSAGE, out)
+    def test_policy_text(self):
+        for (name, call, rejected_as), shape, (stack_name, stack_kb) in itertools.product(
+                POLICY_TEXT_ENTRY_POINTS, ("parens", "if_else"), STACKS):
+            with self.subTest(entry_point=name, shape=shape, stack=stack_name):
+                out = run_child(f"p = policy({shape!r}, {FAR_PAST_THE_LIMIT})\n{call}", stack_kb)
+                self.assertTrue(out.startswith(rejected_as), out[:300])
+                self.assertIn(shapes.LIMIT_MESSAGE, out)
 
-    @parameterized.expand([
-        (f"{shape}_{stack_name}", shape, stack_kb)
-        for shape in shapes.SHAPES
-        for stack_name, stack_kb in STACKS
-    ])
-    def test_every_nesting_shape(self, _name, shape, stack_kb):
-        out = run_child(f"return cedarpy.PolicySet.from_str(policy({shape!r}, {FAR_PAST_THE_LIMIT}))", stack_kb)
-        self.assertTrue(out.startswith("ValueError"), out[:300])
-        self.assertIn(shapes.LIMIT_MESSAGE, out)
+    def test_every_nesting_shape(self):
+        for shape, (stack_name, stack_kb) in itertools.product(shapes.SHAPES, STACKS):
+            with self.subTest(shape=shape, stack=stack_name):
+                out = run_child(
+                    f"return cedarpy.PolicySet.from_str(policy({shape!r}, {FAR_PAST_THE_LIMIT}))", stack_kb)
+                self.assertTrue(out.startswith("ValueError"), out[:300])
+                self.assertIn(shapes.LIMIT_MESSAGE, out)
 
 
 class TestFlatInputThatIsDeepInside(unittest.TestCase):
@@ -181,20 +175,18 @@ class TestNestingAtTheLimit(unittest.TestCase):
     level differs between them.
     """
 
-    @parameterized.expand([
-        (f"{shape}_{stack_name}", shape, stack_kb)
-        for shape in shapes.SHAPES
-        for stack_name, stack_kb in STACKS + [("thread_above_red_zone", ABOVE_RED_ZONE_KB)]
-    ])
-    def test_deepest_accepted_nesting_parses(self, _name, shape, stack_kb):
-        out = run_child(f"return shapes.deepest_accepted({shape!r})", stack_kb)
-        self.assertTrue(out.startswith("RESULT "), out[:300])
-        deepest = int(out.split()[1])
-        # Every shape costs at least one level per repetition and some cost
-        # two, so the deepest accepted nesting is between half the limit and
-        # the limit.
-        self.assertLessEqual(deepest, PARSE_DEPTH_LIMIT, shape)
-        self.assertGreaterEqual(deepest, PARSE_DEPTH_LIMIT // 2 - 4, shape)
+    def test_deepest_accepted_nesting_parses(self):
+        stacks = STACKS + [("thread_above_red_zone", ABOVE_RED_ZONE_KB)]
+        for shape, (stack_name, stack_kb) in itertools.product(shapes.SHAPES, stacks):
+            with self.subTest(shape=shape, stack=stack_name):
+                out = run_child(f"return shapes.deepest_accepted({shape!r})", stack_kb)
+                self.assertTrue(out.startswith("RESULT "), out[:300])
+                deepest = int(out.split()[1])
+                # Every shape costs at least one level per repetition and some
+                # cost two, so the deepest accepted nesting is between half the
+                # limit and the limit.
+                self.assertLessEqual(deepest, PARSE_DEPTH_LIMIT, shape)
+                self.assertGreaterEqual(deepest, PARSE_DEPTH_LIMIT // 2 - 4, shape)
 
 
 class TestParseDepthBoundary(unittest.TestCase):
@@ -310,15 +302,16 @@ class TestPstClauseLimit(unittest.TestCase):
             return PolicySet(templates={}, static_policies={"policy0": template}, template_links=())
     """
 
-    @parameterized.expand(STACKS)
-    def test_policy_with_far_too_many_clauses_is_rejected(self, _name, stack_kb):
-        out = run_child(self._BUILD + f"""
+    def test_policy_with_far_too_many_clauses_is_rejected(self):
+        for stack_name, stack_kb in STACKS:
+            with self.subTest(stack=stack_name):
+                out = run_child(self._BUILD + f"""
         handle = cedarpy.PolicySet.from_pst(nodes({FAR_PAST_THE_LIMIT}))
         del handle
         return "accepted"
         """, stack_kb)
-        self.assertTrue(out.startswith("ValueError"), out[:300])
-        self.assertIn(f"supported limit of {self.MOST_CLAUSES} clauses", out)
+                self.assertTrue(out.startswith("ValueError"), out[:300])
+                self.assertIn(f"supported limit of {self.MOST_CLAUSES} clauses", out)
 
     def test_template_with_far_too_many_clauses_is_rejected(self):
         out = run_child(self._BUILD + f"""
