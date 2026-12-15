@@ -80,7 +80,10 @@ def run_child(body: str, stack_kb: int | None = None) -> str:
     """
     source = _PREAMBLE.format(here=_HERE, body=textwrap.indent(textwrap.dedent(body).strip(), "    "),
                               stack_kb=stack_kb)
-    proc = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True, timeout=300)
+    # `python -c` puts the working directory first on sys.path. From the repo
+    # root the child would import the `cedarpy/` source folder, which has no
+    # compiled extension in CI, instead of the installed wheel.
+    proc = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True, timeout=300, cwd=_HERE)
     where = f"a {stack_kb} KiB thread" if stack_kb else "the main thread"
     if proc.returncode < 0:
         raise AssertionError(
