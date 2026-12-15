@@ -111,16 +111,34 @@ execution_contexts:
       lifecycle: dev
     deployment: |
       GitHub-hosted CI runners (network egress, no inbound listener) and
-      developer machines. Inputs are the project's own source, tests and
-      fixtures; no end-user input reaches this context.
+      developer machines. Inputs are the project's source, tests and
+      fixtures, pull request code from outside contributors' forks, and
+      third-party crates, Python packages and Cedar submodules. No input
+      from a consuming application's end users reaches this context.
 
-      CI runs on `pull_request`, including pull requests from outside
-      contributors' forks, with a read-only token and no secrets. The release
-      job runs only on a tag, behind the `pypi-release` environment's manual
-      approval, and publishes the wheels to PyPI via OIDC trusted publishing.
-      Build-time crates and maturin execute in that job, so a compromised
-      build dependency could alter a published wheel. The weekly triage job
-      holds GH_TRIAGE_TOKEN (contents and pull-request write on this repo).
+      CI runs on `pull_request`, including pull requests from forks, with a
+      read-only token and no secrets. The wheels and sdist are built in those
+      same CI jobs, where build-time crates and maturin execute. The release
+      job runs on a tag or a manual dispatch, behind the `pypi-release`
+      environment's manual approval (`main` and `v*` tags only). It rebuilds
+      nothing: it downloads the built artifacts, attests them and, on a tag
+      only, publishes them to PyPI with maturin via OIDC trusted publishing.
+      A compromised build dependency could therefore alter a published wheel
+      before the approval, and the attestation would cover the altered wheel.
+
+      The wheel builds pin maturin, the Rust toolchain, the Linux build images
+      (by digest) and the crates (`--locked`), so a new upstream release of
+      one of these reaches a wheel only through a commit. Some tools are not
+      pinned: in the Linux build container, maturin-action also downloads the
+      rustup installer, the current stable Rust toolchain, and cffi and
+      pycparser from PyPI. Test dependencies are installed after the wheels
+      are uploaded.
+
+      The weekly triage job runs an AI agent that reads Dependabot alerts and
+      dependency source. The job holds GH_TRIAGE_TOKEN (Dependabot alerts
+      read, contents and pull-request write on this repo) and the k9 API
+      client credentials. `main` accepts changes only through a pull request
+      with passing CI checks, and administrators cannot bypass that.
 
 trust_model:
   untrusted_actors:
