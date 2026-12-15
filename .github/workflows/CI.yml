@@ -31,7 +31,7 @@ jobs:
     # Keep this name stable: branch protection on `main` requires the checks
     # by name. Without it GitHub derives the name from every value in the
     # matrix entry, including the image digest.
-    name: linux (${{ matrix.platform.runner }}, ${{ matrix.platform.target }})
+    name: linux (ubuntu-22.04, ${{ matrix.platform.target }})
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       matrix:
@@ -42,10 +42,11 @@ jobs:
           - runner: ubuntu-22.04
             target: x86_64
             container: quay.io/pypa/manylinux2014_x86_64:2026.12.08-1@sha256:d9425b1e220438b3cb3b79499c0500945e0c0964b49f005494f6719a8f83bc3c
-          # This image publishes no dated tags. The digest was built 2026-06-12.
-          - runner: ubuntu-22.04
+          # A native Arm runner, so the wheel is built and tested without
+          # emulation.
+          - runner: ubuntu-22.04-arm
             target: aarch64
-            container: ghcr.io/rust-cross/manylinux2014-cross:aarch64@sha256:32c92568ebee8db53e0598c21bcd06a6dd1649d45d507646a8a49313c50325f8
+            container: quay.io/pypa/manylinux2014_aarch64:2026.12.08-1@sha256:400d22edcc9d5d35458ad55e37e25ec8a81943923b4b94ff6021d51a61d641a9
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
@@ -53,11 +54,16 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
         with:
-          python-version: 3.13
+          # The versions the test step below runs on. The wheels are built
+          # with the interpreters in the manylinux image, not these.
+          python-version: |
+            3.10
+            3.13
+            3.15
       # Build an explicit interpreter list, not `--find-interpreter`. The
       # manylinux build images gain interpreters over time, so a digest bump
-      # can add one; the aarch64 cross image added PyPy 3.12 (2026-11), which
-      # pyo3 0.29.2 cannot compile for, and that broke the build. Add a new
+      # can add one; an aarch64 image added PyPy 3.12 (2026-11), which pyo3
+      # 0.29.2 cannot compile for, and that broke the build. Add a new
       # interpreter here deliberately, once pyo3 supports it.
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
@@ -76,66 +82,23 @@ jobs:
         with:
           name: wheels-linux-${{ matrix.platform.target }}
           path: dist
-      - name: unit tests (x86_64)
-        if: ${{ startsWith(matrix.platform.target, 'x86_64') }}
+      - name: unit & integration tests
         shell: bash
-        # disabling the PyPI index on `pip install cedarpy` to ensure we
-        # install cedarpy from the local folder
+        # Test the oldest supported Python, the one the other jobs use, and
+        # the newest. Disabling the PyPI index on `pip install cedarpy` ensures
+        # we install cedarpy from the local folder.
         run: |
           set -e
-          python3 -m venv .venv
-          source .venv/bin/activate
-          pip install cedarpy --no-index --find-links dist --force-reinstall
-          pip install -r requirements.txt -r requirements.dev.txt
-          pytest
-      - name: integration tests (x86_64)
-        if: ${{ startsWith(matrix.platform.target, 'x86_64') }}
-        shell: bash
-        run: |
-          set -e
-          source .venv/bin/activate
-          make integration-tests
-      # Register binfmt handlers with a pinned, battle-tested QEMU before
-      # run-on-arch-action runs its own `tonistiigi/binfmt:latest --install all`
-      # (which cannot replace already-registered handlers, so this pin wins).
-      # Observed 2026-08-28 with :latest (QEMU v10.2.3): ldconfig segfaulted
-      # while apt configured libc-bin inside the emulated aarch64 container,
-      # while an identical run minutes earlier passed. ldconfig (static-PIE)
-      # under qemu-user is a known recurring segfault class; we don't know
-      # when or how often v10.2.3 hits it, so pin a fixed version instead of
-      # tracking :latest. v10.2.1 is the newest tag that isn't the observed-
-      # bad one (it was :latest 2026-02..06); if it also segfaults here, step
-      # back to qemu-v9.2.2.
-      - name: pin qemu for aarch64 emulation
-        if: ${{ startsWith(matrix.platform.target, 'aarch64') }}
-        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8  # v4.2.0
-        with:
-          image: tonistiigi/binfmt:qemu-v10.2.1@sha256:d3b963f787999e6c0219a48dba02978769286ff61a5f4d26245cb6a6e5567ea3
-      - name: unit & integration tests (aarch64)
-        if: ${{ startsWith(matrix.platform.target, 'aarch64') }}
-        uses: uraimo/run-on-arch-action@f9b26e3a1a408d5fd530d20c17b9f3f4428ff8d9  # v3.1.0
-        with:
-          arch: ${{ matrix.platform.target }}
-          distro: ubuntu22.04
-          githubToken: ${{ github.token }}
-          install: |
-            apt-get update
-            apt-get install -y --no-install-recommends python3 python3-pip python3.10-venv
-          run: |
-            set -e
-            python3 -m venv .venv
-            source .venv/bin/activate
-            pip3 install cedarpy --no-index --find-links dist --force-reinstall
+          for version in 3.10 3.13 3.15; do
+            echo "===== Python $version ====="
+            "python$version" -m venv ".venv-$version"
+            source ".venv-$version/bin/activate"
+            pip install cedarpy --no-index --find-links dist --force-reinstall
             pip install -r requirements.txt -r requirements.dev.txt
-            echo 'running unit tests'
             pytest
-            echo 'running integration tests'
-            # Run only the hand-written suite. Pointing at the whole
-            # tests/integration dir would also collect the ~60K-case
-            # corpus suite (test_cedar_corpus_tests.py), which is meant
-            # to be opt-in via `make corpus-tests` and is far too slow
-            # under aarch64 emulation.
-            pytest tests/integration/test_cedar_integration_tests.py
+            make integration-tests
+            deactivate
+          done
 
   windows:
     runs-on: ${{ matrix.platform.runner }}
