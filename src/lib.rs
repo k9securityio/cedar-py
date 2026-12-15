@@ -771,7 +771,7 @@ fn tpe_prepare(
         TpeEntitiesArg::Concrete(arg) => {
             let concrete = arg.into_shared(&schema)?;
             // `from_concrete` takes `Entities` by value, so this one clone stays.
-            let partial = PartialEntities::from_concrete((*concrete).clone(), &schema).map_err(|e| {
+            let partial = on_guarded_stack(|| PartialEntities::from_concrete((*concrete).clone(), &schema)).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("failed to load entities for tpe: {e}"))
             })?;
             (partial, Some(concrete))
@@ -780,7 +780,7 @@ fn tpe_prepare(
             let value: serde_json::Value = serde_json::from_str(&json_text).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("failed to parse partial entities as JSON: {e}"))
             })?;
-            let partial = PartialEntities::from_json_value(value, &schema).map_err(|e| {
+            let partial = on_guarded_stack(|| PartialEntities::from_json_value(value, &schema)).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("failed to load partial entities for tpe: {e}"))
             })?;
             (partial, None)
@@ -1510,7 +1510,7 @@ impl PyEntities {
         maybe_detach(py, release_gil, || {
             let mut slot: Option<Schema> = None;
             let schema_ref = resolve_schema_arg_eager(&schema, &mut slot)?;
-            match Entities::from_json_str(s, schema_ref) {
+            match on_guarded_stack(|| Entities::from_json_str(s, schema_ref)) {
                 Ok(inner) => Ok(PyEntities { inner: Arc::new(inner) }),
                 Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
             }
@@ -1534,7 +1534,7 @@ impl PyEntities {
         // Clone keeps the handle immutable; `add_entities_from_json_str` consumes
         // the clone and parses only `delta` (not the base) before recomputing the
         // transitive closure.
-        match (*self.inner).clone().add_entities_from_json_str(delta, schema_ref) {
+        match on_guarded_stack(|| (*self.inner).clone().add_entities_from_json_str(delta, schema_ref)) {
             Ok(inner) => Ok(PyEntities { inner: Arc::new(inner) }),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         }
@@ -1598,7 +1598,7 @@ impl PySchema {
     /// undeclared entity type) raise `ValueError`, like the parse errors in
     /// the constructors.
     fn from_fragment(fragment: SchemaFragment) -> PyResult<Self> {
-        match Schema::from_schema_fragments([fragment.clone()]) {
+        match on_guarded_stack(|| Schema::from_schema_fragments([fragment.clone()])) {
             Ok(inner) => Ok(PySchema { inner: Arc::new(inner), fragment }),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         }
@@ -1625,7 +1625,7 @@ impl PySchema {
         // handle can render itself; `Schema`'s own constructors go through the
         // same fragment parse internally. Schema warnings are dropped, as
         // `Schema::from_str` drops them.
-        maybe_detach(py, release_gil, || match SchemaFragment::from_cedarschema_str(s) {
+        maybe_detach(py, release_gil, || match on_guarded_stack(|| SchemaFragment::from_cedarschema_str(s)) {
             Ok((fragment, _warnings)) => Self::from_fragment(fragment),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         })
@@ -1645,7 +1645,7 @@ impl PySchema {
     #[staticmethod]
     #[pyo3(signature = (s, *, release_gil = false))]
     fn from_json_str(py: Python<'_>, s: &str, release_gil: bool) -> PyResult<Self> {
-        maybe_detach(py, release_gil, || match SchemaFragment::from_json_str(s) {
+        maybe_detach(py, release_gil, || match on_guarded_stack(|| SchemaFragment::from_json_str(s)) {
             Ok(fragment) => Self::from_fragment(fragment),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         })
@@ -1743,11 +1743,16 @@ fn resolve_schema_arg_eager<'a>(
 /// serialize) are the caller's concern — see `parse_schema_arg`,
 /// `resolve_schema_arg`, and `validate_policies`.
 fn parse_schema_src(trimmed: &str) -> Result<Schema, (bool, String)> {
-    if trimmed.starts_with('{') {
-        Schema::from_json_str(trimmed).map_err(|e| (true, e.to_string()))
-    } else {
-        Schema::from_str(trimmed).map_err(|e| (false, e.to_string()))
-    }
+    // Cedar has no depth limit for schemas, so nesting stays unbounded here.
+    // The guaranteed stack keeps realistic schemas from depending on the
+    // caller's thread.
+    on_guarded_stack(|| {
+        if trimmed.starts_with('{') {
+            Schema::from_json_str(trimmed).map_err(|e| (true, e.to_string()))
+        } else {
+            Schema::from_str(trimmed).map_err(|e| (false, e.to_string()))
+        }
+    })
 }
 
 /// Parse the optional `schema` argument (Cedar schema text or JSON) shared by
@@ -2303,7 +2308,10 @@ fn make_entities(entities_str: &str, schema: Option<&Schema>, errs: &mut Vec<Err
 
 /// Load an `Entities` object from the given JSON string and optional schema.
 fn load_entities(entities_str: &str, schema: Option<&Schema>) -> Result<Entities> {
-    return Entities::from_json_str(entities_str, schema).context(format!(
+    // Cedar has no limit on the length of a parent chain, and loading recurses
+    // along it, so chain length stays unbounded here. The guaranteed stack
+    // keeps realistic hierarchies from depending on the caller's thread.
+    return on_guarded_stack(|| Entities::from_json_str(entities_str, schema)).context(format!(
         "failed to parse entities from:\n{}", entities_str)
     );
 }
