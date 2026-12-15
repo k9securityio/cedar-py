@@ -24,7 +24,11 @@ until then. See the `cedarpy.pst` module docstring for the full contract.
 
 Expression nesting is limited to 100 levels; deeper policy text or node trees
 raise `ValueError`. Raising this limit later is backwards compatible, so code
-should treat it as a floor, not an exact ceiling.
+should treat it as a floor, not an exact ceiling. Parsing policy text has its
+own limit, an expression depth of 128, which is counted differently.
+`PolicySet.from_pst` also limits a policy to 126 clauses. The
+[Input Limits Guide](input-limits-guide.md) describes these limits. It also
+states how much thread stack PST conversion needs.
 
 Static policies and unlinked templates only. A residual from
 `is_authorized_partial` cannot be represented this way, because PST rejects any

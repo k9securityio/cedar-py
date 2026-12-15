@@ -19,6 +19,107 @@ fn maybe_detach<T: Send>(py: Python<'_>, release_gil: bool, f: impl FnOnce() -> 
     if release_gil { py.detach(f) } else { f() }
 }
 
+/// Maximum expression depth of a policy parsed from Cedar text or JSON.
+/// The Cedar engine enforces it during parsing and reports a deeper policy as
+/// a parse error.
+///
+/// Cedar's parser recurses once per level of nesting and does not check the
+/// stack, so without a bound a deeply nested policy overflows the thread's
+/// stack, which ends the process instead of raising.
+///
+/// The engine counts the depth of the whole policy: about 3 levels for the
+/// scope, one per level of nesting, and one per operand of a flat chain such
+/// as `a && b && c`. The longest accepted `&&` chain is therefore 126 operands
+/// long (`MAX_PARSE_DEPTH - 2`), and a policy's `when` clauses, which the
+/// engine joins into one conjunction, count toward the same limit.
+///
+/// This limit is a behavioral contract: raising it later is backwards
+/// compatible; lowering it is a breaking change. 128 is 7x the deepest policy
+/// in the upstream fuzzer corpus (depth 18 across 5,485 policies at cedar
+/// 4.15). It is also above the deepest policy `MAX_EXPR_DEPTH` admits, so no
+/// policy that converts to `cedarpy.pst` nodes is rejected here first; keep it
+/// that way if either limit changes.
+///
+/// `MAX_EXPR_DEPTH` is a separate limit with a separate count. It bounds
+/// cedarpy's own conversion to and from `cedarpy.pst` nodes.
+const MAX_PARSE_DEPTH: usize = 128;
+
+/// Stack that must remain on the calling thread for engine work to run there.
+/// With less, `on_guarded_stack` runs the work on a new stack of
+/// `GUARDED_STACK_SIZE` bytes.
+///
+/// Parsing a policy at `MAX_PARSE_DEPTH` needs about 1.6 MiB on Linux arm64
+/// and x86_64 and about 1.9 MiB on macOS arm64 (nested parentheses, the most
+/// expensive form measured, cost 12 to 14 KiB a level at cedar 4.15). 4 MiB
+/// leaves at least 2x. An engine upgrade can change the cost per level:
+/// `tests/unit/test_parse_limits.py` parses every expression form at the limit
+/// just above this size and fails if it no longer fits.
+const GUARDED_STACK_RED_ZONE: usize = 4 * 1024 * 1024;
+
+/// Size of the stack `on_guarded_stack` allocates when the calling thread has
+/// less than `GUARDED_STACK_RED_ZONE` left. 8 MiB is what Linux gives a thread
+/// by default, and what AWS Lambda gives the handler. The memory is reserved,
+/// not committed, and released when the call returns.
+const GUARDED_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Run `f` with at least `GUARDED_STACK_RED_ZONE` bytes of stack, on the
+/// calling thread.
+///
+/// Engine parsing and loading recurse with the depth of their input. A caller
+/// may run cedarpy on a thread whose stack is too small even for input within
+/// `MAX_PARSE_DEPTH` (a 128 KiB thread fits 9 levels of parentheses), so the
+/// outcome must not depend on the caller's stack. When enough stack remains,
+/// `f` runs in place and this costs one comparison.
+///
+/// `f` must not touch Python objects. CPython tracks the bounds of each
+/// thread's C stack, and those checks are wrong on a stack it did not create.
+/// Keep conversions that build or read Python objects outside this call.
+///
+/// A new stack still ends in a guard page: input that recurses past it ends
+/// the process. Pair this with a depth bound wherever the engine offers one.
+fn on_guarded_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(GUARDED_STACK_RED_ZONE, GUARDED_STACK_SIZE, f)
+}
+
+/// The text of the error the engine reports for a policy deeper than
+/// `MAX_PARSE_DEPTH`.
+const DEPTH_LIMIT_ERROR: &str = "exceeds the configured limit";
+
+/// Render `e` followed by each error that caused it, separated by `: `.
+///
+/// The engine's JSON policy errors display only a general message ("error
+/// deserializing a policy/template from JSON") and keep the reason, such as
+/// the depth limit or the JSON syntax error, in `source()`.
+fn error_with_causes(e: &dyn std::error::Error) -> String {
+    let mut message = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        let text = c.to_string();
+        // Some errors already include their cause in their own message.
+        if !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        cause = c.source();
+    }
+    message
+}
+
+/// Parse Cedar policy text, rejecting any policy deeper than
+/// `MAX_PARSE_DEPTH`. Every path that parses policy text goes through this
+/// function; do not call `PolicySet::from_str` directly.
+fn parse_policy_set(text: &str) -> std::result::Result<PolicySet, ParseErrors> {
+    on_guarded_stack(|| PolicySet::from_str_with_depth_limit(text, MAX_PARSE_DEPTH))
+}
+
+/// Parse a policy set from the Cedar JSON (EST) format, rejecting any policy
+/// deeper than `MAX_PARSE_DEPTH`. `serde_json` bounds the nesting of the JSON
+/// text itself, but many shallow conditions still combine into one deep
+/// expression. Do not call `PolicySet::from_json_str` directly.
+fn parse_policy_set_json(text: &str) -> std::result::Result<PolicySet, PolicySetError> {
+    on_guarded_stack(|| PolicySet::from_json_str_with_depth_limit(text, MAX_PARSE_DEPTH))
+}
+
 /// Echo (return) the input string
 #[pyfunction]
 #[pyo3(signature = (s))]
@@ -35,7 +136,16 @@ fn format_policies(s: String, line_width: usize, indent_width: isize) -> PyResul
         indent_width,
     };
 
-    match policies_str_to_pretty(&s, &config) {
+    // The formatter has no depth-limited entry point, so check the depth with
+    // the parser first. Any other parse error is left for the formatter to
+    // report in its own words.
+    if let Err(e) = parse_policy_set(&s) {
+        let message = format!("{e:#}");
+        if message.contains(DEPTH_LIMIT_ERROR) {
+            return Err(pyo3::exceptions::PyValueError::new_err(message));
+        }
+    }
+    match on_guarded_stack(|| policies_str_to_pretty(&s, &config)) {
         Ok(s) => Ok(s),
         Err(e) => Err(pyo3::exceptions::PyValueError::new_err(e.to_string())),
     }
@@ -44,7 +154,7 @@ fn format_policies(s: String, line_width: usize, indent_width: isize) -> PyResul
 #[pyfunction]
 #[pyo3(signature = (s))]
 fn policies_to_json_str(s: String) -> PyResult<String> {
-    match PolicySet::from_str(&s) {
+    match parse_policy_set(&s) {
         Ok(p) => match p.to_json() {
             Ok(v) => match serde_json::to_string(&v) {
                 Ok(s) => Ok(s),
@@ -59,9 +169,9 @@ fn policies_to_json_str(s: String) -> PyResult<String> {
 #[pyfunction]
 #[pyo3(signature = (s))]
 fn policies_from_json_str(s: String) -> PyResult<String> {
-    match PolicySet::from_json_str(&s) {
+    match parse_policy_set_json(&s) {
         Ok(p) => Ok(p.to_string()),
-        Err(e) => Err(pyo3::exceptions::PyValueError::new_err(e.to_string())),
+        Err(e) => Err(pyo3::exceptions::PyValueError::new_err(error_with_causes(&e))),
     }
 }
 
@@ -264,6 +374,15 @@ fn build_literal<'py>(c: &PstClasses<'py>, literal: &pst::Literal) -> PyResult<P
 /// Maximum expression nesting depth converted between `cedar_policy::pst`
 /// expressions and `cedarpy.pst` nodes, enforced in both directions.
 ///
+/// Depth here is the number of nodes from the root of one expression. It does
+/// not include the policy's scope, and it is counted by cedarpy's converters,
+/// not by the engine. `MAX_PARSE_DEPTH` is the separate limit the engine
+/// applies to the whole policy when it parses text or JSON.
+///
+/// The converters recurse on the calling thread's own stack, because they
+/// build and read Python objects and so cannot run inside `on_guarded_stack`.
+/// At this limit they need up to about 160 KiB (Linux, CPython 3.14).
+///
 /// This limit is a behavioral contract: raising it later is backwards
 /// compatible; lowering it is a breaking change. 100 gives ~6x headroom over
 /// the deepest expression in the upstream fuzzer corpus (17 tree levels,
@@ -271,6 +390,20 @@ fn build_literal<'py>(c: &PstClasses<'py>, literal: &pst::Literal) -> PyResult<P
 /// policies) while keeping conversion recursion far from the thread's stack
 /// limit, where overflow aborts the process instead of raising.
 const MAX_EXPR_DEPTH: usize = 100;
+
+/// Maximum number of `when` and `unless` clauses in a policy read from
+/// `cedarpy.pst` nodes.
+///
+/// The engine joins a policy's clauses into one conjunction, nested one level
+/// per clause. `MAX_EXPR_DEPTH` counts within one clause's expression, so it
+/// does not bound that nesting. Without this limit `PolicySet.from_pst`
+/// accepts a policy with any number of clauses, and releasing one with tens of
+/// thousands of them overflows the stack, which ends the process.
+///
+/// The value is the number of `when` clauses a policy parsed from text may
+/// hold under `MAX_PARSE_DEPTH`, so every policy that parses still converts.
+/// Like the other limits it may be raised later, never lowered.
+const MAX_POLICY_CLAUSES: usize = MAX_PARSE_DEPTH - 2;
 
 fn expr_depth_error() -> PyErr {
     pyo3::exceptions::PyValueError::new_err(format!(
@@ -649,7 +782,7 @@ fn tpe_prepare(
     };
     let policy_set = match policies {
         PoliciesArg::Handle(handle) => Arc::clone(&handle.get().inner),
-        PoliciesArg::Source(s) => Arc::new(PolicySet::from_str(&s).map_err(|e|
+        PoliciesArg::Source(s) => Arc::new(parse_policy_set(&s).map_err(|e|
             pyo3::exceptions::PyValueError::new_err(format!("policy parse errors:\n{e:#}")))?),
     };
 
@@ -661,7 +794,7 @@ fn tpe_prepare(
         TpeEntitiesArg::Concrete(arg) => {
             let concrete = arg.into_shared(&schema)?;
             // `from_concrete` takes `Entities` by value, so this one clone stays.
-            let partial = PartialEntities::from_concrete((*concrete).clone(), &schema).map_err(|e| {
+            let partial = on_guarded_stack(|| PartialEntities::from_concrete((*concrete).clone(), &schema)).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("failed to load entities for tpe: {e}"))
             })?;
             (partial, Some(concrete))
@@ -670,7 +803,7 @@ fn tpe_prepare(
             let value: serde_json::Value = serde_json::from_str(&json_text).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("failed to parse partial entities as JSON: {e}"))
             })?;
-            let partial = PartialEntities::from_json_value(value, &schema).map_err(|e| {
+            let partial = on_guarded_stack(|| PartialEntities::from_json_value(value, &schema)).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("failed to load partial entities for tpe: {e}"))
             })?;
             (partial, None)
@@ -790,7 +923,7 @@ fn is_authorized_tpe(
     let mut residual_policies = Vec::new();
     for policy in response.residual_policies() {
         let pid = policy.id().to_string();
-        let pst_policy = policy.to_pst().map_err(|e| {
+        let pst_policy = on_guarded_stack(|| policy.to_pst()).map_err(|e| {
             pyo3::exceptions::PyValueError::new_err(format!("residual policy `{pid}` could not be converted to pst: {e}"))
         })?;
         residual_policies.push((pid, build_template(&classes, pst_policy.body())?));
@@ -876,13 +1009,14 @@ impl TpeState {
 
 /// Parse Cedar policy text into typed cedarpy.pst nodes.
 ///
-/// :raises ValueError: on unparseable policies, unmodelled syntax, or
-///     expression nesting deeper than 100 levels.
+/// :raises ValueError: on unparseable policies, a policy whose expression
+///     depth exceeds 128, unmodelled syntax, or expression nesting deeper than
+///     the 100 levels PST conversion supports.
 #[pyfunction]
 #[pyo3(signature = (s))]
 fn policies_to_pst(py: Python<'_>, s: String) -> PyResult<Py<PyAny>> {
-    let policies = PolicySet::from_str(&s).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-    let pst = policies.to_pst().map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    let policies = parse_policy_set(&s).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    let pst = on_guarded_stack(|| policies.to_pst()).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     let classes = PstClasses::load(py)?;
     build_policy_set(&classes, &pst)
 }
@@ -934,11 +1068,14 @@ impl PyPolicySet {
     ///     GIL. On free-threaded builds the call detaches from the interpreter,
     ///     so garbage collection and other stop-the-world events do not wait on
     ///     it.
-    /// :raises ValueError: if the policies cannot be parsed.
+    /// :raises ValueError: if the policies cannot be parsed, or a policy's
+    ///     expression depth exceeds 128. The engine counts the whole policy,
+    ///     including one level per operand of a flat `&&` chain; see
+    ///     `docs/guides/input-limits-guide.md`.
     #[staticmethod]
     #[pyo3(signature = (s, *, release_gil = false))]
     fn from_str(py: Python<'_>, s: &str, release_gil: bool) -> PyResult<Self> {
-        maybe_detach(py, release_gil, || match PolicySet::from_str(s) {
+        maybe_detach(py, release_gil, || match parse_policy_set(s) {
             Ok(inner) => Ok(PyPolicySet { inner: Arc::new(inner) }),
             // `{:#}` renders the full, span-annotated set of parse errors,
             // matching the detail of the string-authorization parse path.
@@ -956,13 +1093,15 @@ impl PyPolicySet {
     ///     GIL. On free-threaded builds the call detaches from the interpreter,
     ///     so garbage collection and other stop-the-world events do not wait on
     ///     it.
-    /// :raises ValueError: if the JSON policies cannot be parsed.
+    /// :raises ValueError: if the JSON policies cannot be parsed, or a
+    ///     policy's expression depth exceeds 128. The message includes the
+    ///     cause.
     #[staticmethod]
     #[pyo3(signature = (s, *, release_gil = false))]
     fn from_json_str(py: Python<'_>, s: &str, release_gil: bool) -> PyResult<Self> {
-        maybe_detach(py, release_gil, || match PolicySet::from_json_str(s) {
+        maybe_detach(py, release_gil, || match parse_policy_set_json(s) {
             Ok(inner) => Ok(PyPolicySet { inner: Arc::new(inner) }),
-            Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
+            Err(e) => Err(pyo3::exceptions::PyValueError::new_err(error_with_causes(&e))),
         })
     }
 
@@ -977,9 +1116,7 @@ impl PyPolicySet {
     /// :raises ValueError: if the set cannot be represented as PST nodes,
     ///     including expression nesting deeper than 100 levels.
     fn to_pst(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let pst = self
-            .inner
-            .to_pst()
+        let pst = on_guarded_stack(|| self.inner.to_pst())
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{:#}", e)))?;
         let classes = PstClasses::load(py)?;
         build_policy_set(&classes, &pst)
@@ -1000,12 +1137,13 @@ impl PyPolicySet {
     ///     do not wait on it.
     /// :raises TypeError: if given something other than a `cedarpy.pst` node.
     /// :raises ValueError: if the nodes do not form a valid policy set,
-    ///     including expression nesting deeper than 100 levels.
+    ///     including expression nesting deeper than 100 levels or a policy
+    ///     with more than 126 clauses.
     #[staticmethod]
     #[pyo3(signature = (node, *, release_gil = false))]
     fn from_pst(py: Python<'_>, node: &Bound<'_, PyAny>, release_gil: bool) -> PyResult<Self> {
         let pst_set = read_policy_set(node)?;
-        maybe_detach(py, release_gil, || match PolicySet::from_pst(pst_set) {
+        maybe_detach(py, release_gil, || match on_guarded_stack(|| PolicySet::from_pst(pst_set)) {
             Ok(inner) => Ok(PyPolicySet { inner: Arc::new(inner) }),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         })
@@ -1027,9 +1165,10 @@ impl PyPolicySet {
     /// fragment policy's `@id` annotation (which Cedar treats as inert) is
     /// unaffected.
     ///
-    /// :raises ValueError: if `fragment` cannot be parsed.
+    /// :raises ValueError: if `fragment` cannot be parsed, or one of its
+    ///     policies has an expression depth over 128.
     fn with_added_str(&self, fragment: &str) -> PyResult<Self> {
-        let added = PolicySet::from_str(fragment)
+        let added = parse_policy_set(fragment)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{:#}", e)))?;
         let mut merged = (*self.inner).clone();
         // `rename_duplicates = true`: renumber the fragment's per-parse ids that
@@ -1402,7 +1541,7 @@ impl PyEntities {
         maybe_detach(py, release_gil, || {
             let mut slot: Option<Schema> = None;
             let schema_ref = resolve_schema_arg_eager(&schema, &mut slot)?;
-            match Entities::from_json_str(s, schema_ref) {
+            match on_guarded_stack(|| Entities::from_json_str(s, schema_ref)) {
                 Ok(inner) => Ok(PyEntities { inner: Arc::new(inner) }),
                 Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
             }
@@ -1426,7 +1565,7 @@ impl PyEntities {
         // Clone keeps the handle immutable; `add_entities_from_json_str` consumes
         // the clone and parses only `delta` (not the base) before recomputing the
         // transitive closure.
-        match (*self.inner).clone().add_entities_from_json_str(delta, schema_ref) {
+        match on_guarded_stack(|| (*self.inner).clone().add_entities_from_json_str(delta, schema_ref)) {
             Ok(inner) => Ok(PyEntities { inner: Arc::new(inner) }),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         }
@@ -1490,7 +1629,7 @@ impl PySchema {
     /// undeclared entity type) raise `ValueError`, like the parse errors in
     /// the constructors.
     fn from_fragment(fragment: SchemaFragment) -> PyResult<Self> {
-        match Schema::from_schema_fragments([fragment.clone()]) {
+        match on_guarded_stack(|| Schema::from_schema_fragments([fragment.clone()])) {
             Ok(inner) => Ok(PySchema { inner: Arc::new(inner), fragment }),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         }
@@ -1517,7 +1656,7 @@ impl PySchema {
         // handle can render itself; `Schema`'s own constructors go through the
         // same fragment parse internally. Schema warnings are dropped, as
         // `Schema::from_str` drops them.
-        maybe_detach(py, release_gil, || match SchemaFragment::from_cedarschema_str(s) {
+        maybe_detach(py, release_gil, || match on_guarded_stack(|| SchemaFragment::from_cedarschema_str(s)) {
             Ok((fragment, _warnings)) => Self::from_fragment(fragment),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         })
@@ -1537,7 +1676,7 @@ impl PySchema {
     #[staticmethod]
     #[pyo3(signature = (s, *, release_gil = false))]
     fn from_json_str(py: Python<'_>, s: &str, release_gil: bool) -> PyResult<Self> {
-        maybe_detach(py, release_gil, || match SchemaFragment::from_json_str(s) {
+        maybe_detach(py, release_gil, || match on_guarded_stack(|| SchemaFragment::from_json_str(s)) {
             Ok(fragment) => Self::from_fragment(fragment),
             Err(e) => Err(pyo3::exceptions::PyValueError::new_err(format!("{:#}", e))),
         })
@@ -1635,11 +1774,16 @@ fn resolve_schema_arg_eager<'a>(
 /// serialize) are the caller's concern — see `parse_schema_arg`,
 /// `resolve_schema_arg`, and `validate_policies`.
 fn parse_schema_src(trimmed: &str) -> Result<Schema, (bool, String)> {
-    if trimmed.starts_with('{') {
-        Schema::from_json_str(trimmed).map_err(|e| (true, e.to_string()))
-    } else {
-        Schema::from_str(trimmed).map_err(|e| (false, e.to_string()))
-    }
+    // Cedar has no depth limit for schemas, so nesting stays unbounded here.
+    // The guaranteed stack keeps realistic schemas from depending on the
+    // caller's thread.
+    on_guarded_stack(|| {
+        if trimmed.starts_with('{') {
+            Schema::from_json_str(trimmed).map_err(|e| (true, e.to_string()))
+        } else {
+            Schema::from_str(trimmed).map_err(|e| (false, e.to_string()))
+        }
+    })
 }
 
 /// Parse the optional `schema` argument (Cedar schema text or JSON) shared by
@@ -1680,7 +1824,7 @@ impl PoliciesArg {
         match self {
             PoliciesArg::Handle(handle) => &handle.get().inner,
             PoliciesArg::Source(policies) => {
-                let pset = match PolicySet::from_str(policies) {
+                let pset = match parse_policy_set(policies) {
                     Ok(pset) => pset,
                     Err(parse_errors) => {
                         let err_message = format!("policy parse errors:\n{:#}", parse_errors);
@@ -2195,7 +2339,10 @@ fn make_entities(entities_str: &str, schema: Option<&Schema>, errs: &mut Vec<Err
 
 /// Load an `Entities` object from the given JSON string and optional schema.
 fn load_entities(entities_str: &str, schema: Option<&Schema>) -> Result<Entities> {
-    return Entities::from_json_str(entities_str, schema).context(format!(
+    // Cedar has no limit on the length of a parent chain, and loading recurses
+    // along it, so chain length stays unbounded here. The guaranteed stack
+    // keeps realistic hierarchies from depending on the caller's thread.
+    return on_guarded_stack(|| Entities::from_json_str(entities_str, schema)).context(format!(
         "failed to parse entities from:\n{}", entities_str)
     );
 }
@@ -2228,7 +2375,7 @@ fn validate_policies(py: Python<'_>, policies: String, schema: SchemaArg, releas
 /// with the GIL released.
 fn validate(policies: &str, schema: &SchemaArg) -> String {
     // Parse policies
-    let policy_set = match PolicySet::from_str(policies) {
+    let policy_set = match parse_policy_set(policies) {
         Ok(pset) => pset,
         Err(parse_errors) => {
             let result = ValidationResultSer {
@@ -2866,6 +3013,12 @@ fn read_template(obj: &Bound<'_, PyAny>) -> PyResult<pst::Template> {
     );
     let mut clauses = Vec::new();
     for clause in obj.getattr("clauses")?.try_iter()? {
+        if clauses.len() == MAX_POLICY_CLAUSES {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "cedarpy: policy `{}` exceeds the supported limit of {MAX_POLICY_CLAUSES} clauses",
+                obj.getattr("id")?.extract::<String>()?
+            )));
+        }
         clauses.push(read_clause(&clause?)?);
     }
     let template = template.try_with_clauses(clauses).map_err(pst_construction_error)?;

@@ -358,6 +358,9 @@ def is_authorized(request: dict,
     :param policies the Cedar policies, as either a str containing all the policies in the PolicySet
     or a pre-parsed ``PolicySet`` handle (``PolicySet.from_str(...)``). Reusing a handle across calls
     avoids re-parsing the policies on every call; see the ``PolicySet`` class for details.
+    Policy text that cannot be parsed, including a policy whose expression depth exceeds 128, yields
+    ``NoDecision`` with the parse error in ``diagnostics.errors``
+    (see ``docs/guides/input-limits-guide.md``).
     :param entities a list of entities, a json-formatted string containing the list of entities, or a
     pre-parsed ``Entities`` handle (``Entities.from_json_str(...)``). Reusing a handle across calls
     avoids re-parsing the entity graph on every call; see the ``Entities`` class for details.
@@ -453,7 +456,7 @@ def format_policies(policies: str,
     :param indent_width (optional) is the desired indentation width
 
     :returns the formatted policy
-    :raises ValueError: if the input policies cannot be parsed
+    :raises ValueError: if the input policies cannot be parsed, or a policy's expression depth exceeds 128 (see ``docs/guides/input-limits-guide.md``)
     """
     return _internal.format_policies(policies, line_width, indent_width)
 
@@ -464,7 +467,7 @@ def policies_to_json_str(policies: str) -> str:
     :param policies is a str containing the policies to be converted
 
     :returns the json formatted policy
-    :raises ValueError: if the input policies cannot be parsed
+    :raises ValueError: if the input policies cannot be parsed, or a policy's expression depth exceeds 128 (see ``docs/guides/input-limits-guide.md``)
     """
     return _internal.policies_to_json_str(policies)
 
@@ -475,7 +478,7 @@ def policies_from_json_str(policies: str) -> str:
     :param policies is a str containing the policies to be converted
 
     :returns the cedar formatted policy
-    :raises ValueError: if the input policies cannot be parsed
+    :raises ValueError: if the input policies cannot be parsed, or a policy's expression depth exceeds 128 (see ``docs/guides/input-limits-guide.md``)
     """
     return _internal.policies_from_json_str(policies)
 
@@ -486,6 +489,11 @@ def policies_to_pst(policies: str) -> "pst.PolicySet":
     The node set tracks the Cedar engine (see the ``cedarpy.pst`` module
     docs): syntax newer than the modelled node types raises ``ValueError``
     until a cedarpy release models it.
+
+    :raises ValueError: if the policies cannot be parsed, a policy's
+        expression depth exceeds 128, or an expression nests deeper than the
+        100 levels PST conversion supports. The two limits are counted
+        differently; see ``docs/guides/input-limits-guide.md``.
     """
     return _internal.policies_to_pst(policies)
 
@@ -746,7 +754,10 @@ def validate_policies(policies: str,
     including entity type checking, action validation, and type checking of
     expressions in policy conditions.
 
-    :param policies: Cedar policies as a string
+    :param policies: Cedar policies as a string. Policies that cannot be
+        parsed, including a policy whose expression depth exceeds 128, fail
+        validation with a ``Policy parse error`` (see
+        ``docs/guides/input-limits-guide.md``).
     :param schema: Cedar schema (JSON dict, JSON string, Cedar schema string,
         or a pre-parsed ``Schema`` handle)
     :param release_gil: (keyword-only, default ``False``) when ``True``, the

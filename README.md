@@ -464,6 +464,23 @@ print(format_policies(policies))
 # when { resource.owner == principal };
 ```
 
+### Input limits
+
+A policy whose expression depth exceeds 128 does not parse. cedarpy reports it as a parse error, so deeply nested policy text cannot overflow the stack and end your process.
+
+```python
+from cedarpy import PolicySet
+
+deep = "permit(principal, action, resource) when { " + "(" * 200 + "true" + ")" * 200 + " };"
+
+PolicySet.from_str(deep)
+# ValueError: expression depth 203 exceeds the configured limit of 128
+```
+
+`is_authorized` returns `NoDecision` with the error in `diagnostics.errors`. A flat chain counts one level per operand, so the longest `a && b && …` chain a policy can hold is 126 operands.
+
+See the [Input Limits Guide](docs/guides/input-limits-guide.md) for how depth is counted, the stack cedarpy guarantees for parsing, and the two inputs Cedar does not bound: schemas in Cedar syntax and entity parent chains.
+
 ### Inspecting policies as a typed tree
 
 You can inspect policies as a typed tree by using `policies_to_pst` to parse policy text into typed nodes from `cedarpy.pst`, which mirrors `cedar_policy::pst`. Each node is a frozen dataclass, so structural pattern matching replaces walking a tree keyed by string operators. To rewrite a policy set, edit the nodes and hand them back to the engine with `PolicySet.from_pst`.
