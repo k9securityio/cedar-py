@@ -18,16 +18,34 @@ on:
 permissions:
   contents: read
 
+# Versions of the tools that build and publish the wheels. maturin-action
+# otherwise installs the newest maturin and Rust at run time, and maturin also
+# runs in the release job, which can publish to PyPI. Bump them by hand, per
+# the cooldown policy in CLAUDE.md ("Version-selection policy").
+env:
+  MATURIN_VERSION: v1.16.0
+  RUST_TOOLCHAIN: 1.100.1
+
 jobs:
   linux:
+    # Keep this name stable: branch protection on `main` requires the checks
+    # by name. Without it GitHub derives the name from every value in the
+    # matrix entry, including the image digest.
+    name: linux (${{ matrix.platform.runner }}, ${{ matrix.platform.target }})
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       matrix:
         platform:
+          # `container` pins the manylinux build image by digest; the tag is
+          # there for readers, and docker ignores it. These are the images
+          # maturin-action picks for `manylinux: auto`.
           - runner: ubuntu-22.04
             target: x86_64
+            container: quay.io/pypa/manylinux2014_x86_64:2026.12.08-1@sha256:d9425b1e220438b3cb3b79499c0500945e0c0964b49f005494f6719a8f83bc3c
+          # This image publishes no dated tags. The digest was built 2026-06-12.
           - runner: ubuntu-22.04
             target: aarch64
+            container: ghcr.io/rust-cross/manylinux2014-cross:aarch64@sha256:32c92568ebee8db53e0598c21bcd06a6dd1649d45d507646a8a49313c50325f8
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
@@ -37,16 +55,19 @@ jobs:
         with:
           python-version: 3.13
       # Build an explicit interpreter list, not `--find-interpreter`. The
-      # manylinux build images are unpinned and gain interpreters over time;
-      # the aarch64 cross image added PyPy 3.12 (2026-11), which pyo3 0.29.2
-      # cannot compile for, and that broke the build. Add a new interpreter
-      # here deliberately, once pyo3 supports it.
+      # manylinux build images gain interpreters over time, so a digest bump
+      # can add one; the aarch64 cross image added PyPy 3.12 (2026-11), which
+      # pyo3 0.29.2 cannot compile for, and that broke the build. Add a new
+      # interpreter here deliberately, once pyo3 supports it.
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
           target: ${{ matrix.platform.target }}
+          container: ${{ matrix.platform.container }}
           args: >-
-            --release --out dist
+            --release --locked --out dist
             -i python3.10 python3.11 python3.12 python3.13 python3.14 python3.15
             python3.14t python3.15t pypy3.11
           manylinux: auto
@@ -135,8 +156,10 @@ jobs:
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
+          args: --release --locked --out dist --find-interpreter
       - name: Upload wheels
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
@@ -175,8 +198,10 @@ jobs:
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
+          args: --release --locked --out dist --find-interpreter
       - name: Upload wheels
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
@@ -202,6 +227,7 @@ jobs:
       - name: Build sdist
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
           command: sdist
           args: --out dist
       - name: Upload sdist
@@ -237,6 +263,7 @@ jobs:
         if: ${{ startsWith(github.ref, 'refs/tags/') }}
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
           command: upload
           args: --non-interactive --skip-existing wheels-*/*
 
