@@ -12,7 +12,7 @@ The limits on this page turn that outcome into an error your code can handle.
 | Input | Limit | Enforced by | Over the limit |
 |---|---|---|---|
 | Policies, as Cedar text or Cedar JSON | Expression depth 128 | The Cedar engine, during parsing | Parse error |
-| `cedarpy.pst` nodes, in either conversion direction | Expression nesting 100 | cedarpy, during conversion | `ValueError` |
+| `cedarpy.pst` nodes, in either conversion direction | Expression nesting 100; 126 clauses per policy in `PolicySet.from_pst` | cedarpy, during conversion | `ValueError` |
 | JSON documents: entities, context, JSON policies, JSON schemas | 128 levels of JSON nesting | `serde_json`, during parsing | Parse error, reported the way that input's other parse errors are |
 | Schemas in Cedar syntax | None | | See [Inputs without a limit](#inputs-without-a-limit) |
 | Entity parent chains | None | | See [Inputs without a limit](#inputs-without-a-limit) |
@@ -48,7 +48,7 @@ Every function that parses policies applies the limit and reports it the way it 
 
 A `PolicySet` handle built by `from_str` or `from_json_str` was checked when it was built. Passing a handle to an authorization function parses nothing and applies no limit.
 
-`PolicySet.from_pst` applies the PST limit, not the policy depth limit. See [The PST conversion limit](#the-pst-conversion-limit).
+`PolicySet.from_pst` applies the PST limits, not the policy depth limit. See [The PST conversion limit](#the-pst-conversion-limit).
 
 ### How depth is counted
 
@@ -98,8 +98,23 @@ policies.to_pst()
 ```
 
 A single expression within the PST limit is also within the policy depth limit.
-A policy can still exceed the depth limit through its number of `when` and `unless` clauses, which the PST limit does not count.
-`PolicySet.from_pst` accepts such a policy, and it authorizes, but the text `str()` renders for it does not parse with `PolicySet.from_str`.
+
+`PolicySet.from_pst` also limits a policy or template to 126 `when` and `unless` clauses, and raises `ValueError` beyond that.
+The nesting limit counts within one clause, so it does not bound the conjunction Cedar builds from all of a policy's clauses.
+126 is the number of `when` clauses policy text may hold, so every policy that parses still converts.
+
+```python
+from cedarpy import PolicySet as PolicySetHandle
+from cedarpy.pst import BoolLit, PolicySet, ScopeAny, Template, When
+
+template = Template(id="policy0", effect="permit", principal=ScopeAny(), action=ScopeAny(),
+                    resource=ScopeAny(), clauses=(When(BoolLit(True)),) * 127, annotations={})
+
+PolicySetHandle.from_pst(PolicySet(templates={}, static_policies={"policy0": template}, template_links=()))
+# ValueError: cedarpy: policy `policy0` exceeds the supported limit of 126 clauses
+```
+
+One edge remains: a policy with 126 `unless` clauses converts, but the text `str()` renders for it is one level over the policy depth limit and does not parse.
 
 The [Policy Syntax Tree Guide](policy-syntax-tree-guide.md) covers the node types.
 

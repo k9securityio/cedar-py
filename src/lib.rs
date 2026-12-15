@@ -391,6 +391,20 @@ fn build_literal<'py>(c: &PstClasses<'py>, literal: &pst::Literal) -> PyResult<P
 /// limit, where overflow aborts the process instead of raising.
 const MAX_EXPR_DEPTH: usize = 100;
 
+/// Maximum number of `when` and `unless` clauses in a policy read from
+/// `cedarpy.pst` nodes.
+///
+/// The engine joins a policy's clauses into one conjunction, nested one level
+/// per clause. `MAX_EXPR_DEPTH` counts within one clause's expression, so it
+/// does not bound that nesting. Without this limit `PolicySet.from_pst`
+/// accepts a policy with any number of clauses, and releasing one with tens of
+/// thousands of them overflows the stack, which ends the process.
+///
+/// The value is the number of `when` clauses a policy parsed from text may
+/// hold under `MAX_PARSE_DEPTH`, so every policy that parses still converts.
+/// Like the other limits it may be raised later, never lowered.
+const MAX_POLICY_CLAUSES: usize = MAX_PARSE_DEPTH - 2;
+
 fn expr_depth_error() -> PyErr {
     pyo3::exceptions::PyValueError::new_err(format!(
         "cedarpy: expression nesting exceeds the supported limit of {MAX_EXPR_DEPTH} levels"
@@ -1123,7 +1137,8 @@ impl PyPolicySet {
     ///     do not wait on it.
     /// :raises TypeError: if given something other than a `cedarpy.pst` node.
     /// :raises ValueError: if the nodes do not form a valid policy set,
-    ///     including expression nesting deeper than 100 levels.
+    ///     including expression nesting deeper than 100 levels or a policy
+    ///     with more than 126 clauses.
     #[staticmethod]
     #[pyo3(signature = (node, *, release_gil = false))]
     fn from_pst(py: Python<'_>, node: &Bound<'_, PyAny>, release_gil: bool) -> PyResult<Self> {
@@ -2998,6 +3013,12 @@ fn read_template(obj: &Bound<'_, PyAny>) -> PyResult<pst::Template> {
     );
     let mut clauses = Vec::new();
     for clause in obj.getattr("clauses")?.try_iter()? {
+        if clauses.len() == MAX_POLICY_CLAUSES {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "cedarpy: policy `{}` exceeds the supported limit of {MAX_POLICY_CLAUSES} clauses",
+                obj.getattr("id")?.extract::<String>()?
+            )));
+        }
         clauses.push(read_clause(&clause?)?);
     }
     let template = template.try_with_clauses(clauses).map_err(pst_construction_error)?;

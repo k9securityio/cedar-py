@@ -289,6 +289,67 @@ class TestPstConversionOnASmallThread(unittest.TestCase):
         self.assertTrue(out.startswith("RESULT PolicySet"), out[:300])
 
 
+class TestPstClauseLimit(unittest.TestCase):
+    """`PolicySet.from_pst` limits the number of clauses in a policy.
+
+    The engine joins a policy's clauses into one conjunction, nested one level
+    per clause. Releasing a policy with tens of thousands of clauses overflows
+    the stack, and the per-expression PST limit does not count clauses. The
+    limit is the number of `when` clauses policy text may hold, so a policy
+    that parses still converts."""
+
+    MOST_CLAUSES = PARSE_DEPTH_LIMIT - 2
+
+    _BUILD = """
+        from cedarpy.pst import BoolLit, PolicySet, ScopeAny, Template, When
+        def nodes(n, templates=False):
+            template = Template(id="policy0", effect="permit", principal=ScopeAny(), action=ScopeAny(),
+                                resource=ScopeAny(), clauses=(When(BoolLit(True)),) * n, annotations={})
+            if templates:
+                return PolicySet(templates={"policy0": template}, static_policies={}, template_links=())
+            return PolicySet(templates={}, static_policies={"policy0": template}, template_links=())
+    """
+
+    @parameterized.expand(STACKS)
+    def test_policy_with_far_too_many_clauses_is_rejected(self, _name, stack_kb):
+        out = run_child(self._BUILD + f"""
+        handle = cedarpy.PolicySet.from_pst(nodes({FAR_PAST_THE_LIMIT}))
+        del handle
+        return "accepted"
+        """, stack_kb)
+        self.assertTrue(out.startswith("ValueError"), out[:300])
+        self.assertIn(f"supported limit of {self.MOST_CLAUSES} clauses", out)
+
+    def test_template_with_far_too_many_clauses_is_rejected(self):
+        out = run_child(self._BUILD + f"""
+        handle = cedarpy.PolicySet.from_pst(nodes({FAR_PAST_THE_LIMIT}, templates=True))
+        del handle
+        return "accepted"
+        """, SMALL_STACK_KB)
+        self.assertTrue(out.startswith("ValueError"), out[:300])
+
+    def test_clause_count_at_the_limit_converts_and_its_text_parses(self):
+        out = run_child(self._BUILD + f"""
+        handle = cedarpy.PolicySet.from_pst(nodes({self.MOST_CLAUSES}))
+        text = str(handle)
+        del handle
+        return len(cedarpy.PolicySet.from_str(text))
+        """, SMALL_STACK_KB)
+        self.assertEqual("RESULT 1", out)
+
+    def test_one_clause_past_the_limit_is_rejected(self):
+        out = run_child(self._BUILD + f"""
+        return repr(cedarpy.PolicySet.from_pst(nodes({self.MOST_CLAUSES + 1})))
+        """)
+        self.assertTrue(out.startswith("ValueError"), out[:300])
+        self.assertIn("policy0", out)
+
+    def test_every_clause_count_text_parsing_admits_converts(self):
+        text = "permit(principal, action, resource) " + "when { true } " * self.MOST_CLAUSES + ";"
+        nodes = cedarpy.policies_to_pst(text)
+        self.assertEqual(1, len(cedarpy.PolicySet.from_pst(nodes)))
+
+
 class TestSchemaAndEntityLoadingOnASmallThread(unittest.TestCase):
     """Schema and entity loading run with the same guaranteed stack as policy
     parsing. Cedar has no depth limit for them, so these inputs stay unbounded:
