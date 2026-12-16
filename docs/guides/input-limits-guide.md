@@ -134,7 +134,11 @@ Evaluation needs the guarantee even for a trivial policy.
 Cedar does not evaluate a policy when less than 100 KiB of stack appears to remain. It reports `recursion limit reached` for that policy and decides without it.
 On Linux with musl libc, such as Alpine, the main thread appears to have only about 125 KiB ([cedar-policy/cedar#1814](https://github.com/cedar-policy/cedar/issues/1814)).
 
-It does not cover the part of PST conversion that builds and reads Python objects, which runs on the calling thread's own stack.
+If Cedar still reports `recursion limit reached` for a policy, `is_authorized`, `is_authorized_batch`, `is_authorized_partial` and `TpeAuthzResult.reauthorize` return `NoDecision` with the error in `diagnostics.errors`.
+The depth limit and the stack guarantee together should prevent this.
+`is_authorized_tpe` cannot detect it, because Cedar's type-aware evaluation does not say why a policy errored.
+
+The stack guarantee does not cover the part of PST conversion that builds and reads Python objects, which runs on the calling thread's own stack.
 At the PST limit that part needs up to about 160 KiB (measured on Linux with CPython 3.14).
 Call `policies_to_pst`, `PolicySet.to_pst` and `PolicySet.from_pst` from a thread with at least 256 KiB of stack.
 

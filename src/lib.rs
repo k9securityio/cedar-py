@@ -2223,6 +2223,21 @@ pub enum DecisionSer {
     /// that no decision could be safely reached; for example, errors parsing
     /// the policies.
     Deny,
+    /// No decision was reached, because the engine did not finish evaluating a
+    /// policy. See `is_recursion_limit`.
+    NoDecision,
+}
+
+/// Whether the engine gave up on a policy for lack of stack.
+///
+/// Cedar decides without a policy that errors. For an ordinary error, such as a
+/// missing attribute, that is Cedar's defined behavior and cedarpy keeps it.
+/// This error says nothing about the policy or the request: the engine stopped
+/// before it had an answer. Deciding without a skipped `forbid` could allow a
+/// request it denies, so cedarpy reports `NoDecision` instead.
+fn is_recursion_limit(error: &AuthorizationError) -> bool {
+    let AuthorizationError::PolicyEvaluationError(e) = error;
+    matches!(e.inner(), EvaluationError::RecursionLimit(_))
 }
 
 /// Authorization response returned from the `Authorizer`
@@ -2281,7 +2296,9 @@ impl AuthzResponse {
                correlation_id: Option<String>) -> Self {
         let mut reason: HashSet<PolicyId> = HashSet::new();
         let mut id_annotations_by_reason: HashMap<String, String> = HashMap::new();
-        for pid in response.diagnostics().reason() {
+        let undecided = response.diagnostics().errors().any(is_recursion_limit);
+        // Without a decision, no policy contributed to one.
+        for pid in response.diagnostics().reason().filter(|_| !undecided) {
             if let Some(annotation) = lookup_id_annotation(policy_set, pid) {
                 id_annotations_by_reason.insert(pid.to_string(), annotation);
             }
@@ -2289,6 +2306,7 @@ impl AuthzResponse {
         }
         Self {
             decision: match response.decision() {
+                _ if undecided => DecisionSer::NoDecision,
                 Decision::Allow => DecisionSer::Allow,
                 Decision::Deny => DecisionSer::Deny
             },
@@ -2600,6 +2618,17 @@ fn authorize_partial(
     let partial_response = authorizer.is_authorized_partial(&cedar_request, policy_set, &entities);
     let authz_duration = t_authz.elapsed();
 
+    let metrics = HashMap::from([
+        (String::from("parse_policies_duration_micros"), t_parse_policies_duration.as_micros()),
+        (String::from("policies_pre_parsed"), policies_pre_parsed as u128),
+        (String::from("parse_schema_duration_micros"), t_parse_schema_duration.as_micros()),
+        (String::from("schema_pre_parsed"), schema_pre_parsed as u128),
+        (String::from("load_entities_duration_micros"), t_load_entities_duration.as_micros()),
+        (String::from("entities_pre_parsed"), entities_pre_parsed as u128),
+        (String::from("build_request_duration_micros"), build_request_duration.as_micros()),
+        (String::from("authz_duration_micros"), authz_duration.as_micros()),
+    ]);
+
     let decision = partial_response.decision().map(|d| match d {
         Decision::Allow => DecisionSer::Allow,
         Decision::Deny => DecisionSer::Deny,
@@ -2609,6 +2638,7 @@ fn authorize_partial(
     for policy in partial_response.definitely_satisfied() {
         reason.insert(policy.id().clone());
     }
+    let mut undecided = false;
     let errored_ids: Vec<&PolicyId> = partial_response.definitely_errored().collect();
     let errors: Vec<String> = if errored_ids.is_empty() {
         Vec::new()
@@ -2617,6 +2647,7 @@ fn authorize_partial(
         // documented way to recover the per-policy error strings. Safe here
         // because these policies error regardless of how unknowns are bound.
         let concretized = partial_response.clone().concretize();
+        undecided = concretized.diagnostics().errors().any(is_recursion_limit);
         let error_map: HashMap<&PolicyId, String> = concretized.diagnostics().errors()
             .map(|e| {
                 let AuthorizationError::PolicyEvaluationError(pe) = e;
@@ -2628,6 +2659,25 @@ fn authorize_partial(
                 .unwrap_or_else(|| format!("error while evaluating policy `{pid}`: unknown error")))
             .collect()
     };
+    if undecided {
+        // No residuals either: re-evaluating them would decide without the
+        // policy the engine did not finish.
+        return serde_json::to_string(&PartialAuthzResponse {
+            decision: None,
+            correlation_id,
+            diagnostics: PartialDiagnosticsSer {
+                reason: HashSet::new(),
+                id_annotations_by_reason: HashMap::new(),
+                errors,
+                may_be_determining: Vec::new(),
+                must_be_determining: Vec::new(),
+                nontrivial_residuals: Vec::new(),
+                unknown_entities: Vec::new(),
+            },
+            residuals: HashMap::new(),
+            metrics,
+        }).unwrap();
+    }
     let may_be_determining: Vec<String> = partial_response.may_be_determining()
         .map(|p| p.id().to_string()).collect();
     let must_be_determining: Vec<String> = partial_response.must_be_determining()
@@ -2646,17 +2696,6 @@ fn authorize_partial(
         }
         residuals.insert(pid_str, policy.to_json().unwrap_or(json!(null)));
     }
-
-    let metrics = HashMap::from([
-        (String::from("parse_policies_duration_micros"), t_parse_policies_duration.as_micros()),
-        (String::from("policies_pre_parsed"), policies_pre_parsed as u128),
-        (String::from("parse_schema_duration_micros"), t_parse_schema_duration.as_micros()),
-        (String::from("schema_pre_parsed"), schema_pre_parsed as u128),
-        (String::from("load_entities_duration_micros"), t_load_entities_duration.as_micros()),
-        (String::from("entities_pre_parsed"), entities_pre_parsed as u128),
-        (String::from("build_request_duration_micros"), build_request_duration.as_micros()),
-        (String::from("authz_duration_micros"), authz_duration.as_micros()),
-    ]);
 
     let response = PartialAuthzResponse {
         decision,

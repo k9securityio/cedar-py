@@ -38,6 +38,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Authorization and validation no longer report `recursion limit reached` for a policy because the calling thread has little stack. Cedar does not evaluate a policy when less than 100 KiB of stack appears to remain, which happened on threads created with a small `threading.stack_size()` and on the main thread on Linux with musl libc, such as Alpine ([cedar-policy/cedar#1814](https://github.com/cedar-policy/cedar/issues/1814)). `is_authorized`, `is_authorized_batch`, `is_authorized_partial`, `is_authorized_tpe`, `TpeAuthzResult.reauthorize` and `validate_policies` now run on the guaranteed stack described above.
+- (Potentially breaking) `is_authorized`, `is_authorized_batch`, `is_authorized_partial` and `TpeAuthzResult.reauthorize` return `NoDecision` when Cedar runs out of stack before it finishes evaluating a policy, with `recursion limit reached` in `diagnostics.errors` and no `diagnostics.reasons`. They previously returned the decision of the remaining policies, which could be `Allow` when the unfinished policy was a `forbid`. The depth limit and the guaranteed stack should keep this from happening. Other evaluation errors, such as a missing attribute, do not change the decision.
 
 ## [4.12.2] - 2026-10-14
 

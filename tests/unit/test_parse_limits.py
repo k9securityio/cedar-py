@@ -450,6 +450,35 @@ class TestEvaluationOnASmallThread(unittest.TestCase):
                 """, stack_kb)
                 self.assertEqual("RESULT Decision.Allow []", out)
 
+    def test_a_forbid_too_long_to_evaluate_never_allows(self):
+        # Without the depth limit the engine runs out of stack on this policy
+        # and skips it, and the permit would decide.
+        for call in ("cedarpy.is_authorized(request, policies, [])",
+                     "cedarpy.is_authorized_batch([request], policies, [])[0]",
+                     "cedarpy.is_authorized_partial(request, policies, [])"):
+            with self.subTest(call=call):
+                out = run_child(f"""
+                    request = {{**REQUEST, "context": {{"n": 1}}}}
+                    policies = ("permit(principal, action, resource);"
+                                "forbid(principal, action, resource) when {{ " + " && ".join(["context.n == 1"] * 4000) + " }};")
+                    r = {call}
+                    return f'{{r.decision}} {{r.allowed}} {{r.diagnostics.reasons}} {{len(r.diagnostics.errors)}}'
+                """)
+                self.assertEqual("RESULT Decision.NoDecision False [] 1", out)
+
+    def test_an_ordinary_error_does_not_change_the_decision(self):
+        # Cedar defines this result: a policy that errors does not apply. Only
+        # running out of stack gives no decision.
+        out = run_child("""
+            policies = ('permit(principal, action, resource);'
+                        'permit(principal, action, resource) when { context.missing == 1 };')
+            full = cedarpy.is_authorized(REQUEST, policies, [])
+            partial = cedarpy.is_authorized_partial(REQUEST, policies, [])
+            return f'{full.decision} {len(full.diagnostics.errors)} {partial.decision} {len(partial.diagnostics.errors)}'
+        """)
+        self.assertEqual("RESULT Decision.Allow 1 Decision.Allow 1", out)
+
+
 
 class TestRenderingOnASmallThread(unittest.TestCase):
     """Writing a policy at the parse limit out as Cedar text or JSON works on
