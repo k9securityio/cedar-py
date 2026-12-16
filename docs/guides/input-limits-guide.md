@@ -128,7 +128,7 @@ A thread may have less: `threading.stack_size()` can set a thread's stack as low
 When the calling thread has less than 4 MiB of stack left, cedarpy runs the work on a temporary 8 MiB stack on the same thread and releases it when the call returns.
 When the thread has enough, the work runs in place and the check costs one comparison. This is the usual case on Linux with glibc and in AWS Lambda, where threads have 8 MiB.
 
-The guarantee covers policy parsing, policy formatting, schema parsing, entity and context loading, authorization, partial evaluation, validation and the engine's side of PST conversion.
+The guarantee covers policy parsing, policy formatting, schema parsing, entity and context loading, authorization, partial evaluation, validation, the engine's side of PST conversion, and writing policies, entities and schemas out as Cedar text or JSON.
 
 Evaluation needs the guarantee even for a trivial policy.
 Cedar does not evaluate a policy when less than 100 KiB of stack appears to remain. It reports `recursion limit reached` for that policy and decides without it.

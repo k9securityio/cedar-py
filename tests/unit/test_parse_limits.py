@@ -451,6 +451,62 @@ class TestEvaluationOnASmallThread(unittest.TestCase):
                 self.assertEqual("RESULT Decision.Allow []", out)
 
 
+class TestRenderingOnASmallThread(unittest.TestCase):
+    """Writing a policy at the parse limit out as Cedar text or JSON works on
+    any thread. Rendering recurses like parsing does, and the JSON form nests
+    deeper than the text."""
+
+    def test_policies(self):
+        stacks = STACKS + [("thread_above_red_zone", ABOVE_RED_ZONE_KB)]
+        calls = {
+            "PolicySet_str": "str(cedarpy.PolicySet.from_str(p))",
+            "policies_to_json_str": "cedarpy.policies_to_json_str(p)",
+            "merge_of_equal_policies": "cedarpy.PolicySet.from_str(p).with_added_str(p)",
+        }
+        for shape, (name, call), (stack_name, stack_kb) in itertools.product(("not", "set"), calls.items(), stacks):
+            with self.subTest(shape=shape, call=name, stack=stack_name):
+                out = run_child(f"p = policy({shape!r}, shapes.deepest_accepted({shape!r}))\nreturn len({call})", stack_kb)
+                self.assertTrue(out.startswith("RESULT "), out[:300])
+
+    def test_policies_from_json_str(self):
+        # serde_json's own nesting limit keeps this below the parse limit.
+        for stack_name, stack_kb in STACKS:
+            with self.subTest(stack=stack_name):
+                out = run_child("""
+                    text = cedarpy.policies_to_json_str(policy("not", 40))
+                    return cedarpy.policies_from_json_str(text).count("!")
+                """, stack_kb)
+                self.assertEqual("RESULT 40", out)
+
+    def test_entities_and_schema(self):
+        for stack_name, stack_kb in STACKS:
+            with self.subTest(stack=stack_name):
+                out = run_child("""
+                    value = 1
+                    for _ in range(50):
+                        value = {"a": value}
+                    entities = cedarpy.Entities.from_json_str(json.dumps(
+                        [{"uid": {"type": "User", "id": "a"}, "attrs": {"a": value}, "parents": []}]))
+                    schema = cedarpy.Schema.from_str(shapes.schema_nested_records(100))
+                    return f'{len(json.loads(str(entities)))} {"unrenderable" in str(schema)}'
+                """, stack_kb)
+                self.assertEqual("RESULT 1 False", out)
+
+    def test_type_aware_residuals(self):
+        # Building the residual nodes uses the caller's stack (see
+        # TestPstConversionOnASmallThread), hence the larger small thread.
+        for stack_name, stack_kb in [("main_thread", None), ("small_pst_thread", 256)]:
+            with self.subTest(stack=stack_name):
+                out = run_child("""
+                    schema = SCHEMA.replace("entity Doc;", "entity Doc { b: Bool };")
+                    condition = "!(" * 40 + "resource.b" + ")" * 40
+                    p = "permit(principal, action, resource) when { " + condition + " };"
+                    r = cedarpy.is_authorized_tpe(TPE_REQUEST, p, "[]", schema)
+                    return f'{r.decision} {str(r.residual_policy_set).count("!")}'
+                """, stack_kb)
+                self.assertEqual("RESULT Decision.NoDecision 40", out)
+
+
 class TestSchemaAndEntityLoadingOnASmallThread(unittest.TestCase):
     """Schema and entity loading run with the same guaranteed stack as policy
     parsing. Cedar has no depth limit for them, so these inputs stay unbounded:

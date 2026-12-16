@@ -65,9 +65,9 @@ const GUARDED_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// Run `f` with at least `GUARDED_STACK_RED_ZONE` bytes of stack, on the
 /// calling thread.
 ///
-/// Engine parsing, loading and evaluation recurse with the depth of their
-/// input. A caller may run cedarpy on a thread whose stack is too small even
-/// for input within `MAX_PARSE_DEPTH` (a 128 KiB thread fits 9 levels of
+/// Engine parsing, loading, evaluation and rendering recurse with the depth of
+/// their input. A caller may run cedarpy on a thread whose stack is too small
+/// even for input within `MAX_PARSE_DEPTH` (a 128 KiB thread fits 9 levels of
 /// parentheses), so the outcome must not depend on the caller's stack. When
 /// enough stack remains, `f` runs in place and this costs one comparison.
 ///
@@ -160,23 +160,20 @@ fn format_policies(s: String, line_width: usize, indent_width: isize) -> PyResul
 #[pyfunction]
 #[pyo3(signature = (s))]
 fn policies_to_json_str(s: String) -> PyResult<String> {
-    match parse_policy_set(&s) {
-        Ok(p) => match p.to_json() {
-            Ok(v) => match serde_json::to_string(&v) {
-                Ok(s) => Ok(s),
-                Err(e) => Err(pyo3::exceptions::PyValueError::new_err(e.to_string()))
-            },
-            Err(e) => Err(pyo3::exceptions::PyValueError::new_err(e.to_string()))
-        },
-        Err(e) => Err(pyo3::exceptions::PyValueError::new_err(e.to_string())),
-    }
+    // Building the JSON value, writing it and freeing it all recurse.
+    on_guarded_stack(|| {
+        let policies = parse_policy_set(&s).map_err(|e| e.to_string())?;
+        let json = policies.to_json().map_err(|e| e.to_string())?;
+        serde_json::to_string(&json).map_err(|e| e.to_string())
+    })
+    .map_err(pyo3::exceptions::PyValueError::new_err::<String>)
 }
 
 #[pyfunction]
 #[pyo3(signature = (s))]
 fn policies_from_json_str(s: String) -> PyResult<String> {
     match parse_policy_set_json(&s) {
-        Ok(p) => Ok(p.to_string()),
+        Ok(p) => Ok(on_guarded_stack(|| p.to_string())),
         Err(e) => Err(pyo3::exceptions::PyValueError::new_err(error_with_causes(&e))),
     }
 }
@@ -929,7 +926,8 @@ fn is_authorized_tpe(
 
     let classes = PstClasses::load(py)?;
     let mut residual_policies = Vec::new();
-    for policy in response.residual_policies() {
+    let residuals: Vec<_> = on_guarded_stack(|| response.residual_policies().into_iter().collect());
+    for policy in residuals {
         let pid = policy.id().to_string();
         let pst_policy = on_guarded_stack(|| policy.to_pst()).map_err(|e| {
             pyo3::exceptions::PyValueError::new_err(format!("residual policy `{pid}` could not be converted to pst: {e}"))
@@ -942,7 +940,7 @@ fn is_authorized_tpe(
     // Every residual, including the concretely true, false, and error ones,
     // as a reusable handle. A caller re-evaluates it with is_authorized once
     // the unknowns are bound.
-    let residual_policy_set = Py::new(py, PyPolicySet { inner: Arc::new(response.policy_set()) })?;
+    let residual_policy_set = Py::new(py, PyPolicySet { inner: Arc::new(on_guarded_stack(|| response.policy_set())) })?;
 
     let metrics = PyDict::new(py);
     metrics.set_item("build_request_duration_micros", build_request_duration.as_micros())?;
@@ -1185,8 +1183,9 @@ impl PyPolicySet {
         // concatenated text would. cedar updates any internal references to the
         // renamed ids. The only error path left is a malformed fragment, caught
         // by `from_str` above; `merge` itself cannot fail here.
-        merged
-            .merge(&added, true)
+        // Merging compares the two policies when their ids collide, which
+        // recurses.
+        on_guarded_stack(|| merged.merge(&added, true))
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         Ok(PyPolicySet { inner: Arc::new(merged) })
     }
@@ -1343,7 +1342,7 @@ impl PyPolicySet {
 
     /// The policy set rendered back to Cedar policy text.
     fn __str__(&self) -> String {
-        self.inner.to_string()
+        on_guarded_stack(|| self.inner.to_string())
     }
 
     fn __repr__(&self) -> String {
@@ -1589,7 +1588,7 @@ impl PyEntities {
         // `Entities` exposes only `write_to_json` (to a writer), not a
         // string/value dump, so render through an in-memory buffer.
         let mut buf: Vec<u8> = Vec::new();
-        match self.inner.write_to_json(&mut buf) {
+        match on_guarded_stack(|| self.inner.write_to_json(&mut buf)) {
             Ok(()) => String::from_utf8_lossy(&buf).into_owned(),
             Err(e) => format!("<unrenderable Entities: {e}>"),
         }
@@ -1695,7 +1694,7 @@ impl PySchema {
     fn __str__(&self) -> String {
         // `to_cedarschema` can fail on JSON-schema constructs with no Cedar
         // syntax spelling; report rather than raise, as `Entities.__str__` does.
-        match self.fragment.to_cedarschema() {
+        match on_guarded_stack(|| self.fragment.to_cedarschema()) {
             Ok(rendered) => rendered,
             Err(e) => format!("<unrenderable Schema: {e}>"),
         }
