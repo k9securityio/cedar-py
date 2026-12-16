@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Authorization and validation no longer report `recursion limit reached` for a policy because the calling thread has little stack. Cedar does not evaluate a policy when less than 100 KiB of stack appears to remain, and authorization skips a policy that errors, so the decision could be wrong. This happened on threads created with a small `threading.stack_size()` and on the main thread on Linux with musl libc, such as Alpine ([cedar-policy/cedar#1814](https://github.com/cedar-policy/cedar/issues/1814)). cedarpy now parses, loads, evaluates and renders Cedar input with at least 4 MiB of stack, whatever stack the calling thread has. A thread with less runs the work on a temporary 8 MiB stack and releases it when the call returns. This does not limit how deeply a policy may be nested: one nested thousands of levels deep still overflows the stack and ends the process.
+
+### Changed
+
+- Wheels are built for a fixed list of Pythons: CPython 3.10 to 3.15 and free-threaded 3.14t and 3.15t on Linux, macOS and Windows, and PyPy 3.11 on Linux.
+- The embedded `serde_json` is 1.0.157 (was 1.0.151) and `serde` is 1.0.230 (was 1.0.229, which its author yanked).
+
 ## [4.12.2] - 2026-10-14
 
 ### Added
