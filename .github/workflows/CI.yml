@@ -25,6 +25,15 @@ permissions:
 env:
   MATURIN_VERSION: v1.16.0
   RUST_TOOLCHAIN: 1.100.1
+  # The CPythons every wheel job builds for (Linux adds PyPy). Name them, and
+  # do not use `--find-interpreter`, which builds for whatever the runner or
+  # container image has: the Windows image has no 3.10, so that wheel went
+  # missing. maturin does not need them installed; for one that is not, it uses
+  # its own copy of that Python's build settings. So do not install them with
+  # setup-python either: that downloads and runs unpinned code before the build.
+  WHEEL_PYTHONS: >-
+    python3.10 python3.11 python3.12 python3.13 python3.14 python3.15
+    python3.14t python3.15t
 
 jobs:
   linux:
@@ -52,19 +61,9 @@ jobs:
         with:
           submodules: 'true'
           persist-credentials: false
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
-        with:
-          # The versions the test step below runs on. The wheels are built
-          # with the interpreters in the manylinux image, not these.
-          python-version: |
-            3.10
-            3.13
-            3.15
-      # Build an explicit interpreter list, not `--find-interpreter`. The
-      # manylinux build images gain interpreters over time, so a digest bump
-      # can add one; an aarch64 image added PyPy 3.12 (2026-11), which pyo3
-      # 0.29.2 cannot compile for, and that broke the build. Add a new
-      # interpreter here deliberately, once pyo3 supports it.
+      # The manylinux images gain interpreters over time: an aarch64 image
+      # added PyPy 3.12 (2026-11), which pyo3 0.29.2 cannot compile for. Add
+      # a new PyPy here deliberately, once pyo3 supports it.
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
@@ -74,22 +73,34 @@ jobs:
           container: ${{ matrix.platform.container }}
           args: >-
             --release --locked --out dist
-            -i python3.10 python3.11 python3.12 python3.13 python3.14 python3.15
-            python3.14t python3.15t pypy3.11
+            -i ${{ env.WHEEL_PYTHONS }} pypy3.11
           manylinux: auto
       - name: Upload wheels
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: wheels-linux-${{ matrix.platform.target }}
           path: dist
+      # Keep this after the build and upload. For a version the runner lacks,
+      # setup-python downloads and runs an installer and the latest pip, both
+      # unpinned, and they must not run before the wheels are built.
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+        with:
+          # The versions the test step below runs on. The wheels are built
+          # with the interpreters in the manylinux image, not these.
+          python-version: |
+            3.10
+            3.13
+            3.14t
+            3.15
       - name: unit & integration tests
         shell: bash
-        # Test the oldest supported Python, the one the other jobs use, and
-        # the newest. Disabling the PyPI index on `pip install cedarpy` ensures
-        # we install cedarpy from the local folder.
+        # Test the oldest supported Python, the one the other jobs use, a
+        # free-threaded build, and the newest. Disabling the PyPI index on
+        # `pip install cedarpy` ensures we install cedarpy from the local
+        # folder.
         run: |
           set -e
-          for version in 3.10 3.13 3.15; do
+          for version in 3.10 3.13 3.14t 3.15; do
             echo "===== Python $version ====="
             "python$version" -m venv ".venv-$version"
             source ".venv-$version/bin/activate"
@@ -122,7 +133,7 @@ jobs:
           maturin-version: ${{ env.MATURIN_VERSION }}
           rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
           target: ${{ matrix.platform.target }}
-          args: --release --locked --out dist --find-interpreter
+          args: --release --locked --out dist -i ${{ env.WHEEL_PYTHONS }}
       - name: Upload wheels
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
@@ -164,7 +175,7 @@ jobs:
           maturin-version: ${{ env.MATURIN_VERSION }}
           rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
           target: ${{ matrix.platform.target }}
-          args: --release --locked --out dist --find-interpreter
+          args: --release --locked --out dist -i ${{ env.WHEEL_PYTHONS }}
       - name: Upload wheels
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
