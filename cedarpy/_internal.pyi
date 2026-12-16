@@ -1,7 +1,7 @@
 """Type stubs for cedarpy's Rust extension. Prefer the public wrappers in
 ``cedarpy`` (e.g. ``cedarpy.is_authorized``); do not import ``_internal`` directly.
 """
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Union
 
 import cedarpy.pst
 
@@ -269,6 +269,23 @@ class Schema:
         """Parse a ``Schema`` from the Cedar JSON schema format. Raises ``ValueError`` on parse errors.
 
         ``release_gil=True`` releases the GIL while Cedar parses and compiles.
+        """
+        ...
+
+    def entity_types(self) -> FrozenSet[cedarpy.pst.EntityType]:
+        """Return all declared entity types, including external types."""
+        ...
+
+    def actions(self) -> FrozenSet[cedarpy.pst.EntityUid]:
+        """Return all declared actions, including external actions."""
+        ...
+
+    def resources_for_action(self, action: cedarpy.pst.EntityUid) -> Optional[FrozenSet[cedarpy.pst.EntityType]]:
+        """Return the action's declared resource types, or ``None`` if the action is absent.
+
+        External actions and actions without resource types return an empty ``frozenset``.
+        Raises ``TypeError`` if ``action`` is not an ``EntityUid`` with an ``EntityType``
+        and a string id. Raises ``ValueError`` for an invalid type name component.
         """
         ...
 
