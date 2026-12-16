@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `is_authorized`, `is_authorized_batch`, `is_authorized_partial`, `is_authorized_tpe`, and `TpeAuthzResult.reauthorize` accept `cedarpy.pst.EntityUid` for a concrete principal, action, or resource. In TPE, `pst.EntityType` still means the id is unknown ([#126](https://github.com/k9securityio/cedar-py/pull/126)). Thanks [@h0rv](https://github.com/h0rv)!
+
 - `is_authorized_tpe(request, policies, entities, schema, verbose=False)` evaluates policies with a principal or resource known only by type. Use `PartialEntities` for partially known entity data and `result.reauthorize(...)` to check a concrete request. Cedar's `tpe` feature is experimental and may change in any release. See the [Type-Aware Partial Evaluation Guide](docs/guides/type-aware-partial-evaluation-guide.md) ([#109](https://github.com/k9securityio/cedar-py/pull/109)). Thanks [@h0rv](https://github.com/h0rv)!
 
 - `cedarpy.pst.VariadicOp` represents an `isInRange` call with two or more ranges, such as `context.ip.isInRange(ip("10.0.0.0/8"), ip("192.168.0.0/16"))`. Its `rights` field holds the ranges and must not be empty. The engine stabilized this form in 4.15. Before this release `policies_to_pst` raised `ValueError` for it. A call with a single range is still a `BinaryOp` with `op="is_in_range"` ([#128](https://github.com/k9securityio/cedar-py/issues/128)).
