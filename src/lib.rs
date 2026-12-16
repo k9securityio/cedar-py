@@ -65,11 +65,17 @@ const GUARDED_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// Run `f` with at least `GUARDED_STACK_RED_ZONE` bytes of stack, on the
 /// calling thread.
 ///
-/// Engine parsing and loading recurse with the depth of their input. A caller
-/// may run cedarpy on a thread whose stack is too small even for input within
-/// `MAX_PARSE_DEPTH` (a 128 KiB thread fits 9 levels of parentheses), so the
-/// outcome must not depend on the caller's stack. When enough stack remains,
-/// `f` runs in place and this costs one comparison.
+/// Engine parsing, loading and evaluation recurse with the depth of their
+/// input. A caller may run cedarpy on a thread whose stack is too small even
+/// for input within `MAX_PARSE_DEPTH` (a 128 KiB thread fits 9 levels of
+/// parentheses), so the outcome must not depend on the caller's stack. When
+/// enough stack remains, `f` runs in place and this costs one comparison.
+///
+/// Evaluation and typechecking need this even for a trivial policy. The engine
+/// reports a recursion error instead of evaluating when `stacker` sees less
+/// than 100 KiB left, and authorization skips a policy that errors. With musl
+/// libc, `stacker` sees only about 125 KiB for the whole main thread, so the
+/// decision varied from one process to the next (cedar-policy/cedar#1814).
 ///
 /// `f` must not touch Python objects. CPython tracks the bounds of each
 /// thread's C stack, and those checks are wrong on a stack it did not create.
@@ -761,7 +767,7 @@ struct TpeState {
 
 impl TpeState {
     fn evaluate(&self) -> PyResult<TpeResponse<'_>> {
-        self.policy_set.tpe(&self.partial_request, &self.partial_entities, &self.schema)
+        on_guarded_stack(|| self.policy_set.tpe(&self.partial_request, &self.partial_entities, &self.schema))
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("tpe evaluation failed: {e}")))
     }
 }
@@ -815,7 +821,7 @@ fn tpe_prepare(
     // `is_authorized_partial`. An explicitly empty context is `{}`.
     let cedar_context = match context {
         Some(ctx_json) => Some(
-            Context::from_json_str(ctx_json, Some((&schema, &action_euid))).map_err(|e| {
+            on_guarded_stack(|| Context::from_json_str(ctx_json, Some((&schema, &action_euid)))).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("failed to parse context: {e}"))
             })?,
         ),
@@ -823,13 +829,15 @@ fn tpe_prepare(
     };
 
     let t_build_request = Instant::now();
-    let partial_request = PartialRequest::new(
-        parse_partial_entity_uid(&partial_euid_from_value(principal, "principal")?, "principal")?,
+    let partial_principal = parse_partial_entity_uid(&partial_euid_from_value(principal, "principal")?, "principal")?;
+    let partial_resource = parse_partial_entity_uid(&partial_euid_from_value(resource, "resource")?, "resource")?;
+    let partial_request = on_guarded_stack(|| PartialRequest::new(
+        partial_principal,
         action_euid,
-        parse_partial_entity_uid(&partial_euid_from_value(resource, "resource")?, "resource")?,
+        partial_resource,
         cedar_context.clone(),
         &schema,
-    )
+    ))
     .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("failed to build partial request: {e}")))?;
     let build_request_duration = t_build_request.elapsed();
 
@@ -988,7 +996,7 @@ impl TpeState {
         let tpe_duration = t_tpe.elapsed();
 
         let t_reauthorize = Instant::now();
-        let reauthorized = response.reauthorize(&concrete_request, &concrete)
+        let reauthorized = on_guarded_stack(|| response.reauthorize(&concrete_request, &concrete))
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("reauthorization failed: {e}")))?;
         let reauthorize_duration = t_reauthorize.elapsed();
 
@@ -1939,7 +1947,13 @@ impl RequestArgs {
         self.get_request_with_default_context(schema, None)
     }
 
+    /// The engine evaluates context values as it loads them, so this runs on
+    /// the guarded stack.
     fn get_request_with_default_context(&self, schema: Option<&Schema>, default_context: Option<&Context>) -> Result<Request> {
+        on_guarded_stack(|| self.build_request(schema, default_context))
+    }
+
+    fn build_request(&self, schema: Option<&Schema>, default_context: Option<&Context>) -> Result<Request> {
         let principal: EntityUid = self.principal.parse("principal")?;
         let action: EntityUid = self.action.parse("action")?;
         let resource: EntityUid = self.resource.parse("resource")?;
@@ -2027,52 +2041,56 @@ fn is_authorized_batch(requests: Vec<Bound<'_, PyDict>>,
     let mut responses_vec: Vec<String> = Vec::new();
 
     // evaluate access one at a time (future work: eval in parallel)
-    for request_args in request_args_vec.iter() {
-        if errs.is_empty() {
-            let ans = execute_authorization_request(&request_args,
-                                                    policy_set,
-                                                    entities,
-                                                    schema_ref,
-                                                    verbose);
-            let response_string: String = match ans {
-                Ok(mut ans) => {
-                    ans.metrics.insert(String::from("parse_policies_duration_micros"),
-                                       t_parse_policies_duration.as_micros());
-                    ans.metrics.insert(String::from("policies_pre_parsed"),
-                                       policies_pre_parsed as u128);
-                    ans.metrics.insert(String::from("parse_schema_duration_micros"),
-                                       t_parse_schema_duration.as_micros());
-                    ans.metrics.insert(String::from("schema_pre_parsed"),
-                                       schema_pre_parsed as u128);
-                    ans.metrics.insert(String::from("load_entities_duration_micros"),
-                                       t_load_entities_duration.as_micros());
-                    ans.metrics.insert(String::from("entities_pre_parsed"),
-                                       entities_pre_parsed as u128);
+    // One guarded stack serves the whole batch. Nothing in the loop touches a
+    // Python object: the requests were read into `RequestArgs` above.
+    on_guarded_stack(|| {
+        for request_args in request_args_vec.iter() {
+            if errs.is_empty() {
+                let ans = execute_authorization_request(&request_args,
+                                                        policy_set,
+                                                        entities,
+                                                        schema_ref,
+                                                        verbose);
+                let response_string: String = match ans {
+                    Ok(mut ans) => {
+                        ans.metrics.insert(String::from("parse_policies_duration_micros"),
+                                           t_parse_policies_duration.as_micros());
+                        ans.metrics.insert(String::from("policies_pre_parsed"),
+                                           policies_pre_parsed as u128);
+                        ans.metrics.insert(String::from("parse_schema_duration_micros"),
+                                           t_parse_schema_duration.as_micros());
+                        ans.metrics.insert(String::from("schema_pre_parsed"),
+                                           schema_pre_parsed as u128);
+                        ans.metrics.insert(String::from("load_entities_duration_micros"),
+                                           t_load_entities_duration.as_micros());
+                        ans.metrics.insert(String::from("entities_pre_parsed"),
+                                           entities_pre_parsed as u128);
 
-                    let to_json_str_result = serde_json::to_string(&ans);
-                    match to_json_str_result {
-                        Ok(json_str) => { json_str }
-                        Err(err) => {
-                            if verbose { println!("{:#}", err); }
-                            make_authz_result_for_errors(&vec![Error::from(err)])
+                        let to_json_str_result = serde_json::to_string(&ans);
+                        match to_json_str_result {
+                            Ok(json_str) => { json_str }
+                            Err(err) => {
+                                if verbose { println!("{:#}", err); }
+                                make_authz_result_for_errors(&vec![Error::from(err)])
+                            }
                         }
                     }
-                }
-                Err(errs) => {
-                    if verbose {
-                        for err in &errs {
-                            println!("{:#}", err);
+                    Err(errs) => {
+                        if verbose {
+                            for err in &errs {
+                                println!("{:#}", err);
+                            }
                         }
+                        make_authz_result_for_errors(&errs)
                     }
-                    make_authz_result_for_errors(&errs)
-                }
-            };
-            responses_vec.push(response_string);
-        } else {
-            responses_vec.push(make_authz_result_for_errors(&errs))
+                };
+                responses_vec.push(response_string);
+            } else {
+                responses_vec.push(make_authz_result_for_errors(&errs))
+            }
+
         }
-
-    }
+    });
 
     Ok(responses_vec)
 }
@@ -2368,11 +2386,11 @@ fn lookup_id_annotation(policy_set: &PolicySet, pid: &PolicyId) -> Option<String
 #[pyfunction]
 #[pyo3(signature = (policies, schema, *, release_gil = false))]
 fn validate_policies(py: Python<'_>, policies: String, schema: SchemaArg, release_gil: bool) -> String {
-    maybe_detach(py, release_gil, || validate(&policies, &schema))
+    maybe_detach(py, release_gil, || on_guarded_stack(|| validate(&policies, &schema)))
 }
 
 /// The body of `validate_policies`. It touches no Python objects, so it can run
-/// with the GIL released.
+/// with the GIL released and on the guarded stack.
 fn validate(policies: &str, schema: &SchemaArg) -> String {
     // Parse policies
     let policy_set = match parse_policy_set(policies) {
@@ -2480,23 +2498,34 @@ fn is_authorized_partial(
     schema: Option<SchemaArg>,
     verbose: Option<bool>,
 ) -> String {
-    let verbose = verbose.unwrap_or(false);
+    on_guarded_stack(|| authorize_partial(&request, &policies, &entities, &schema, verbose.unwrap_or(false)))
+}
+
+/// The body of `is_authorized_partial`. It borrows its arguments, so the
+/// Python handles among them are released by the caller, off the guarded stack.
+fn authorize_partial(
+    request: &HashMap<String, Option<String>>,
+    policies: &PoliciesArg,
+    entities: &EntitiesArg,
+    schema: &Option<SchemaArg>,
+    verbose: bool,
+) -> String {
     let mut errs: Vec<Error> = vec![];
 
-    let policies_pre_parsed = matches!(&policies, PoliciesArg::Handle(_));
+    let policies_pre_parsed = matches!(policies, PoliciesArg::Handle(_));
     let t_parse_policies = Instant::now();
     let mut policy_set_slot: Option<PolicySet> = None;
     let policy_set = policies.resolve(&mut policy_set_slot, &mut errs, verbose);
     let t_parse_policies_duration = t_parse_policies.elapsed();
 
-    let schema_pre_parsed = matches!(&schema, Some(SchemaArg::Handle(_)));
+    let schema_pre_parsed = matches!(schema, Some(SchemaArg::Handle(_)));
     let t_start_schema = Instant::now();
     let mut schema_slot: Option<Schema> = None;
-    let schema_ref = resolve_schema_arg(&schema, &mut schema_slot, &mut errs, verbose);
+    let schema_ref = resolve_schema_arg(schema, &mut schema_slot, &mut errs, verbose);
     let t_parse_schema_duration = t_start_schema.elapsed();
     let schema = schema_ref;
 
-    let entities_pre_parsed = matches!(&entities, EntitiesArg::Handle(_));
+    let entities_pre_parsed = matches!(entities, EntitiesArg::Handle(_));
     let t_load_entities = Instant::now();
     let entities = entities.resolve_partial(schema, &mut errs);
     let t_load_entities_duration = t_load_entities.elapsed();
