@@ -124,7 +124,7 @@ cedarpy runs Cedar's parsing, loading, evaluation and validation with at least 4
 The size of the calling thread's stack does not change the decision.
 
 Parsing a policy at the depth limit needs up to about 2 MiB of stack.
-A thread may have less: `threading.stack_size()` can set a thread's stack as low as 32 KiB. By default macOS gives a worker thread 512 KiB, Windows 1 MiB, and Linux with musl libc 128 KiB.
+A thread may have less: `threading.stack_size()` can set a thread's stack as low as 32 KiB. The default also varies: Windows gives a thread 1 MiB, and some Python builds for musl libc give a worker thread 128 KiB.
 When the calling thread has less than 4 MiB of stack left, cedarpy runs the work on a temporary 8 MiB stack on the same thread and releases it when the call returns.
 When the thread has enough, the work runs in place and the check costs one comparison. This is the usual case on Linux with glibc and in AWS Lambda, where threads have 8 MiB.
 
