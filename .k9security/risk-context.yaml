@@ -29,9 +29,9 @@ project:
   open_source: true
 
 reviewed:
-  date: "2026-10-16"
+  date: "2026-12-15"
   by: Stephen Kuenzli <skuenzli@k9security.io>
-  commit: 675886e2
+  commit: 032fd0cc
 
 execution_contexts:
   - id: runtime
