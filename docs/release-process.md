@@ -31,6 +31,25 @@ Update four files:
 
 If `CHANGELOG.md`'s `[Unreleased]` section is thin or missing entries that should be there, fill them in from `git log v<previous>..main` before promoting it. Contributors are expected to update `[Unreleased]` in their PRs, but this is the maintainer's last chance to catch gaps.
 
+Review every crate change since the last release. Build scripts and proc macros run while the wheels are built, so a bad crate version can alter a published wheel:
+
+```bash
+git fetch --tags
+git diff v<previous> -- Cargo.lock
+make cargo-deny
+```
+
+For each crate that was added or changed version, check that:
+
+- A commit or PR since the last release explains it. Investigate any change you can't trace to one.
+- The version was published at least 7 days ago (14 for a semver-major), unless it is a security fix. See "Version-selection policy" in `CLAUDE.md`.
+- The published code matches what its release notes say. `https://diff.rs/<crate>/<old>/<new>` compares the files published to crates.io, which can differ from the GitHub repository. Look first at `build.rs`, proc macros, and new code that uses the network, files, environment variables or processes.
+- A crate that is new to the lockfile is one its parent should need. `cargo tree --locked --target all -i <crate>` shows what pulls it in.
+
+`make cargo-deny` needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) installed. It fails on yanked versions and crates from outside crates.io, and only warns about advisories. For each warning, decide whether cedarpy can reach the affected code. If it can, take the fix before releasing. If it can't, say why in the PR.
+
+Update a crate that fails one of these checks, or hold the release. Record what you reviewed in the release PR's description. Repeat the review if `Cargo.lock` changes after it.
+
 Commit with a message whose body is the draft release notes:
 
 ```bash

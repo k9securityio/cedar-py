@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - (Potentially breaking) `format_policies` writes an attribute that is a valid identifier without quotes: `principal["name"]` becomes `principal.name`. `policies_from_json_str` no longer wraps attribute accesses and operands in redundant parentheses. The policies are equivalent, but exact-text comparisons against earlier output fail.
   - `is_authorized` is faster: upstream measures ~1.8× on its benchmark and ~3× on a 1,000-policy set. Schema parsing is ~2–6× faster.
 - Linux wheels are built for an explicit interpreter list: CPython 3.10 to 3.15, free-threaded 3.14t and 3.15t, and PyPy 3.11. The build previously used every interpreter in the manylinux image, which broke when the aarch64 image added PyPy 3.12. PyPy 3.12 wheels are not built because pyo3 0.29.2 does not compile for it.
+- The embedded `serde_json` is 1.0.157 (was 1.0.151), which fixes [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649), [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) and [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659). Earlier cedarpy wheels don't appear to be affected: the first two need `serde_json`'s `raw_value` feature, which cedarpy does not enable, and neither cedarpy nor Cedar parses a JSON map with boolean keys. `serde` is 1.0.230 (was 1.0.229, which its author yanked).
 
 ## [4.12.2] - 2026-10-14
 

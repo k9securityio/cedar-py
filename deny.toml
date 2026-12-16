@@ -1,0 +1,22 @@
+# cargo-deny configuration: which Rust crates `Cargo.lock` may contain.
+# The `cargo-deny` job in .github/workflows/CI.yml runs it on every PR.
+# Run it locally with `make cargo-deny`.
+
+[graph]
+# Check every crate that any target or feature could pull in.
+all-features = true
+
+[advisories]
+# A yanked version fails the check. A RustSec advisory only warns, through the
+# `-W` flags in the Makefile's `cargo-deny` target: most advisories are not
+# reachable through cedarpy, so each one needs a judgement, not a blocked PR.
+# To silence an advisory once it has been judged, add it here with the reason:
+#   ignore = [{ id = "RUSTSEC-YYYY-NNNN", reason = "..." }]
+yanked = "deny"
+
+[sources]
+# Every crate comes from crates.io. A git dependency or another registry
+# fails the check.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

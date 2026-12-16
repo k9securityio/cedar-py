@@ -230,6 +230,38 @@ jobs:
           command: upload
           args: --non-interactive --skip-existing wheels-*/*
 
+  # Supply-chain guardrail: cargo-deny fails when Cargo.lock holds a yanked
+  # version or a crate from anywhere but crates.io. A crate with a known
+  # advisory only warns, because most are not reachable through cedarpy; the
+  # warning is shown on the run. deny.toml holds the rules. The binary is
+  # downloaded and checked against a pinned hash, so this adds no third-party
+  # action.
+  cargo-deny:
+    name: Check Rust dependencies (cargo-deny)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Check advisories and sources
+        env:
+          CARGO_DENY_VERSION: 0.22.3
+          CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          set -euo pipefail
+          name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          cd "$RUNNER_TEMP"
+          curl -sSfLO "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${name}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  ${name}.tar.gz" | sha256sum --check
+          tar xzf "${name}.tar.gz"
+          cd "$GITHUB_WORKSPACE"
+          status=0
+          make cargo-deny CARGO_DENY="$RUNNER_TEMP/${name}/cargo-deny" 2>&1 | tee "$RUNNER_TEMP/deny.log" || status=$?
+          sed -n 's/^warning\[\([a-z-]*\)\]: /::warning title=cargo-deny \1::/p' "$RUNNER_TEMP/deny.log"
+          exit "$status"
+
   # Supply-chain guardrail: zizmor audits the workflows for unpinned
   # actions, script injection, dangerous triggers, and over-broad
   # permissions. Run via `pipx run` (preinstalled on ubuntu-latest) to
