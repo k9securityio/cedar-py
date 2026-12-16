@@ -257,7 +257,11 @@ def is_authorized(request: dict,
     re-parsing the schema on every call; see the ``Schema`` class for details.
     :param verbose (optional) boolean determining whether to enable verbose logging output within the library
 
-    :returns an AuthzResult
+    :returns an AuthzResult. Cedar decides without a policy that fails to evaluate, such as one that reads
+    a missing attribute, and lists the error in ``diagnostics.errors``. A ``forbid`` that errors does not
+    deny, so check ``diagnostics.errors`` if your policies rely on one. The exception is
+    ``recursion limit reached``, which means Cedar ran out of stack before it finished evaluating a policy.
+    ``decision`` is then ``NoDecision`` and ``diagnostics.reasons`` is empty.
 
     """
     return is_authorized_batch(requests=[request],
@@ -415,7 +419,8 @@ class PartialAuthzResult:
     When the authorizer can reach a definitive decision despite unknowns,
     ``decision`` is ``Allow`` or ``Deny``. When unknowns prevent a decision,
     ``decision`` is ``NoDecision`` and ``residuals`` contains simplified
-    policy ASTs awaiting further evaluation. When input errors occur,
+    policy ASTs awaiting further evaluation. When input errors occur, or
+    Cedar runs out of stack before it finishes evaluating a policy,
     ``decision`` is ``NoDecision`` and ``residuals`` is empty.
     """
 

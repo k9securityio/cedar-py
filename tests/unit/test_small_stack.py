@@ -179,6 +179,62 @@ class TestAuthorization(SmallStackTestCase):
         """)
 
 
+class TestRecursionLimit(unittest.TestCase):
+    """If the engine still runs out of stack on a policy, there is no decision.
+
+    cedarpy 4.12 has no limit on the length of a condition, and evaluating one
+    with thousands of operands needs more stack than cedarpy provides. The
+    engine skips that policy. If it is a `forbid`, the others could allow a
+    request it denies."""
+
+    OPERANDS = 16000
+    CONDITIONS = {
+        "and": f'" && ".join(["context.n == 1"] * {OPERANDS})',
+        "or": f'" || ".join(["context.n == 2"] * {OPERANDS} + ["context.n == 1"])',
+        "add": f'"context.n + " * {OPERANDS} + "0 == {OPERANDS}"',
+    }
+    ERRORS = "['error while evaluating policy `policy1`: recursion limit reached']"
+    # Not the small threads: releasing a policy this long recurses on the
+    # caller's own stack and overflows a small one.
+    STACKS = [("main_thread", None), ("8_mib_thread", 8 * 1024)]
+
+    def assert_result(self, expected: str, body: str):
+        for (name, condition), (stack_name, stack_kb) in itertools.product(self.CONDITIONS.items(), self.STACKS):
+            with self.subTest(condition=name, stack=stack_name):
+                self.assertEqual("RESULT " + expected, run_child(f"""
+                    request = {{**REQUEST, "context": {{"n": 1}}}}
+                    policies = ("permit(principal, action, resource);"
+                                "forbid(principal, action, resource) when {{ " + {condition} + " }};")
+                    {body}
+                """, stack_kb))
+
+    def test_authorization(self):
+        self.assert_result(f"Decision.NoDecision False [] {self.ERRORS}", """
+                    r = cedarpy.is_authorized(request, policies, [])
+                    return f'{r.decision} {r.allowed} {r.diagnostics.reasons} {r.diagnostics.errors}'""")
+
+    def test_batch(self):
+        self.assert_result(f"Decision.NoDecision False [] {self.ERRORS}", """
+                    r = cedarpy.is_authorized_batch([request], policies, [])[0]
+                    return f'{r.decision} {r.allowed} {r.diagnostics.reasons} {r.diagnostics.errors}'""")
+
+    def test_partial_evaluation(self):
+        self.assert_result(f"Decision.NoDecision False [] {self.ERRORS} {{}}", """
+                    r = cedarpy.is_authorized_partial(request, policies, [])
+                    return f'{r.decision} {r.allowed} {r.diagnostics.reasons} {r.diagnostics.errors} {r.residuals}'""")
+
+    def test_an_ordinary_error_does_not_change_the_decision(self):
+        # Cedar defines this result: a policy that errors does not apply.
+        out = run_child("""
+            policies = ('permit(principal, action, resource);'
+                        'permit(principal, action, resource) when { context.missing == 1 };')
+            full = cedarpy.is_authorized(REQUEST, policies, [])
+            partial = cedarpy.is_authorized_partial(REQUEST, policies, [])
+            return f'{full.decision} {len(full.diagnostics.errors)} {partial.decision} {len(partial.diagnostics.errors)}'
+        """)
+        self.assertEqual("RESULT Decision.Allow 1 Decision.Allow 1", out)
+
+
 class TestValidation(SmallStackTestCase):
 
     def test_validation(self):
