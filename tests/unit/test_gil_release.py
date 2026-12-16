@@ -7,12 +7,16 @@ a call that releases it stalls the thread only while converting its arguments
 and result.
 """
 import json
+import sys
 import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 from cedarpy import Entities, PolicySet, Schema, policies_to_pst, validate_policies
+
+# `sys._is_gil_enabled` exists from 3.13.
+GIL_ENABLED = getattr(sys, "_is_gil_enabled", lambda: True)()
 
 
 def _longest_stall(call) -> tuple[float, float]:
@@ -164,6 +168,7 @@ class GilReleaseTestCase(unittest.TestCase):
                     f"of a {duration * 1000:.0f} ms call",
                 )
 
+    @unittest.skipUnless(GIL_ENABLED, "a free-threaded build has no GIL to hold")
     def test_default_holds_the_gil(self) -> None:
         duration, stall = self._measure("validate_policies", self.held)
         self.assertGreater(
