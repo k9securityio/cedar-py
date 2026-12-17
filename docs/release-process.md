@@ -1,6 +1,6 @@
 # Release Process
 
-Releasing a new `cedarpy` version is a tag-driven process. Pushing a `v*` tag to `main` triggers the `release` job in
+Releasing a new `cedarpy` version is a tag-driven process. Pushing a `v*` tag triggers the `release` job in
 `.github/workflows/CI.yml`, which builds wheels on every platform, generates SLSA build-provenance attestations, and
 publishes to PyPI via [Trusted Publishing](https://docs.pypi.org/trusted-publishers/) (OIDC — no long-lived tokens).
 
@@ -129,6 +129,35 @@ If editorial polish is needed for the GitHub-rendered version (e.g. an opening p
 - Cedar Policy engine version change, if any
 - Build / supply-chain changes
 - Behavior changes called out under `Changed`
+
+## Patch releases from a maintenance branch
+
+Use a maintenance branch to release a fix for an older line after `main` has moved to a newer Cedar engine. `release/X.Y.x` holds the line. Each patch is prepared on its own `release/X.Y.Z` branch, then merged and tagged on `release/X.Y.x`.
+
+If the line has no maintenance branch yet, create it from the line's last release tag and push it:
+
+```bash
+git fetch --tags
+git checkout -b release/X.Y.x v<last X.Y release>
+git push -u origin release/X.Y.x
+```
+
+Then follow the release steps above, with these differences:
+
+1. **Branch from the maintenance branch.** Start `release/X.Y.Z` from an updated `release/X.Y.x`, not from `main`.
+2. **Bring over only what the patch needs.** If `main` has the same problem, fix it there in a separate PR. Do not merge `main` into the maintenance branch, because that brings in the newer engine.
+3. **Check the workflow.** CI runs the `CI.yml` on the release branch, and the tag runs the copy in the tagged commit. If that copy is older than `main`'s, update it first, in its own commit.
+4. **Open the PR against `release/X.Y.x`.** The `release-branches` ruleset covers `main` and every `release/4.Y.x` branch. It requires a PR and the same passing checks on each. An older line whose `CI.yml` does not report those checks by name cannot merge until step 3 is done.
+5. **Tag the merge commit on `release/X.Y.x`:**
+
+    ```bash
+    git checkout release/X.Y.x && git pull
+    git tag -a vX.Y.Z -m "cedarpy vX.Y.Z"
+    git push origin vX.Y.Z
+    ```
+
+6. **Do not mark an old line as the latest release.** If a newer line is already released, add `--latest=false` to `gh release create`.
+7. **Record the release on `main`.** Open a PR that copies the `[X.Y.Z]` section and its comparison link into `CHANGELOG.md`, and updates the line's `cedarpy release` cell in the README compatibility table. Do not merge the maintenance branch into `main`.
 
 ## Rollback
 
