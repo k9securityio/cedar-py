@@ -111,6 +111,67 @@ jobs:
             deactivate
           done
 
+  musllinux:
+    # Keep this name stable and independent of the matrix image digest.
+    name: musllinux (${{ matrix.platform.target }})
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      matrix:
+        platform:
+          # `container` pins the musllinux build image by digest; the tag is
+          # there for readers, and docker ignores it.
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            container: quay.io/pypa/musllinux_1_2_x86_64:2026.12.08-1@sha256:b86c67515cc2f46a3b626bc449bc206ac0915ba2db7f419bec900fc3ebc90d9e
+          # A native Arm runner, so the wheel is built and tested without
+          # emulation.
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+            container: quay.io/pypa/musllinux_1_2_aarch64:2026.12.08-1@sha256:b582ef36d3ca014bc99ffde038e9892928e806cbf3338b85b0360c59b7bb0ab4
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          submodules: 'true'
+          persist-credentials: false
+      - name: Build wheels
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
+        with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
+          target: ${{ matrix.platform.target }}
+          container: ${{ matrix.platform.container }}
+          args: >-
+            --release --locked --out dist
+            -i ${{ env.WHEEL_PYTHONS }}
+          manylinux: musllinux_1_2
+      - name: Upload wheels
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: wheels-musllinux-${{ matrix.platform.target }}
+          path: dist
+      - name: unit & integration tests
+        shell: bash
+        # Test the oldest supported Python, the one the other jobs use, a
+        # free-threaded build, and the newest, inside the musllinux container.
+        # Disabling the PyPI index on `pip install cedarpy` ensures we install
+        # cedarpy from the local folder.
+        env:
+          CONTAINER_IMAGE: ${{ matrix.platform.container }}
+        run: |
+          set -e
+          docker run --rm -v "$PWD:/work" -w /work "$CONTAINER_IMAGE" bash -ce '
+            for version in 3.10 3.13 3.14t 3.15; do
+              echo "===== Python $version ====="
+              "python$version" -m venv "/tmp/.venv-$version"
+              source "/tmp/.venv-$version/bin/activate"
+              pip install cedarpy --no-index --find-links dist --force-reinstall
+              pip install -r requirements.txt -r requirements.dev.txt
+              pytest
+              pytest tests/integration/test_cedar_integration_tests.py
+              deactivate
+            done
+          '
+
   windows:
     runs-on: ${{ matrix.platform.runner }}
     strategy:
@@ -214,7 +275,7 @@ jobs:
     name: Release
     runs-on: ubuntu-latest
     if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
-    needs: [linux, windows, macos, sdist]
+    needs: [linux, musllinux, windows, macos, sdist]
     # Requires a GitHub environment named "pypi-release" and a matching
     # PyPI trusted publisher configured at
     # https://pypi.org/manage/project/cedarpy/settings/publishing/
