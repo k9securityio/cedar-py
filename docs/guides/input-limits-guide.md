@@ -155,6 +155,18 @@ Deeper input overflows the stack. The process ends; no exception is raised.
 On macOS arm64 with cedar-policy 4.15 that happens at about 4,300 nested record types, about 9,900 nested set types, or a parent chain of about 15,000 entities.
 These figures depend on the platform, the engine version and the stack the call has. Do not rely on them as limits.
 
+**A long parent chain can run out of memory before it overflows the stack.** Cedar stores every ancestor of every entity, so memory grows with roughly the square of the chain's length.
+These are the peak memory figures for a process that authorizes one request with a single parent chain (Linux arm64 and x86_64, glibc, CPython 3.13, cedar-policy 4.15):
+
+| Entities in the chain | Peak memory |
+| --- | --- |
+| 1,000 | about 140 MiB |
+| 1,500 | about 270 MiB |
+| 3,000 | about 960 MiB |
+| 4,000 | about 1.7 GiB |
+
+On Linux arm64 with 4 GiB of memory, a chain of 10,000 ended the process: it ran out of memory in one run and overflowed the stack in another.
+
 Accept these inputs only from a source you trust, or bound them before calling cedarpy:
 
 - Build schemas from your application's own definitions, not from text a tenant or end user supplies.
