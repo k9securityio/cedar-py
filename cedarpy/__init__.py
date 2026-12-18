@@ -161,8 +161,8 @@ class AuthzResult:
         ``allowed`` keeps Cedar's skip-on-error behavior. Cedar skips a policy that errors
         during evaluation and decides with the other policies. A skipped ``forbid`` denies
         nothing, so ``allowed`` can be ``True`` while ``diagnostics.errors`` is not empty.
-        Use ``allowed_without_errors`` to deny in that case. To decide which property suits
-        your application, read
+        Use ``allowed_without_errors`` to deny in that case. Learn more about Cedar's
+        skip-on-error behavior and its consequences for application design at:
         https://docs.cedarpolicy.com/auth/authorization.html#request-authorization-discussion
         """
         return Decision.Allow == self.decision
@@ -171,20 +171,24 @@ class AuthzResult:
     def allowed_without_errors(self) -> bool:
         """``True`` only when ``decision`` is ``Allow`` and ``diagnostics.errors`` is empty.
 
-        Use this property in place of ``allowed`` when a request must not proceed if any
-        policy errored during evaluation. Cedar skips a policy that errors and decides with
-        the other policies:
+        Use this property in place of ``allowed`` to deny a request when any policy errored
+        during evaluation.
+
+        Cedar skips a policy that errors and decides with the other policies. A skipped
+        ``forbid`` denies nothing, so ``allowed`` can be ``True`` for a request that the
+        ``forbid`` was written to deny. This property is ``False`` for that request.
+
+        This property denies more requests than ``allowed`` does. When a policy errors for a
+        request, this property is ``False`` for that request, whatever the other policies
+        decide. The policy can be a ``permit``: skipping a ``permit`` never grants access, but
+        its error still makes this property ``False``.
+
+        A policy that passes ``validate_policies`` cannot raise most evaluation errors, if the
+        request and entities conform to the schema. Integer overflow and an entity that is
+        missing from ``entities`` can still raise one.
+
+        Cedar documents both behaviors and how they impact application design:
         https://docs.cedarpolicy.com/auth/authorization.html#request-authorization-discussion
-        A skipped ``forbid`` denies nothing, so ``allowed`` can be ``True`` for a request that
-        the ``forbid`` was written to deny.
-
-        The cost is availability. One policy that errors makes this property ``False`` for
-        every request on which it errors. That includes a ``permit``, although skipping a
-        ``permit`` can only reduce access.
-
-        ``validate_policies`` checks policies against a schema and prevents most evaluation
-        errors. It does not prevent all of them: integer overflow and an entity that is
-        missing from ``entities`` are two that remain. See
         https://docs.cedarpolicy.com/policies/validation.html#validation-benefits-of-schema
         """
         return self.allowed and not self.diagnostics.errors
@@ -493,9 +497,10 @@ class PartialAuthzResult:
 
     @property
     def allowed(self) -> bool:
-        """allowed is ``True`` iff ``decision == Decision.Allow``. Both ``Deny`` and
-        ``NoDecision`` return ``False``; check ``decision`` directly to
-        distinguish a denial from an unknown-blocked partial result.
+        """``True`` only when ``decision`` is ``Allow``. ``False`` for ``Deny`` and ``NoDecision``.
+
+        Check ``decision`` to tell a ``Deny`` from a ``NoDecision``. See the class docstring
+        for the cases that give ``NoDecision``.
         """
         return Decision.Allow == self.decision
 
@@ -507,9 +512,11 @@ class PartialAuthzResult:
         policy errored during evaluation. See ``AuthzResult.allowed_without_errors`` for the
         reasons and the cost.
 
-        A partial result with ``NoDecision`` can also list errors. The residual of a policy
-        that errored never applies and no longer reports the error, so keep these errors and
-        check them when you evaluate the residuals.
+        A ``NoDecision`` result can also have errors, and they appear only in this result.
+        In ``residuals``, Cedar replaces each policy that errored with a policy whose
+        condition is ``false``. Evaluating the residuals later reports no error for that
+        policy. Check this result's ``diagnostics.errors`` before you rely on that later
+        evaluation.
         """
         return self.allowed and not self.diagnostics.errors
 
