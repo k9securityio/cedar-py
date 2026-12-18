@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `AuthzResult.allowed_without_errors` is `True` only when `decision` is `Allow` and `diagnostics.errors` is empty. Use it in place of `allowed` when a request must not proceed if any policy errored during evaluation. Cedar skips a policy that errors and decides with the other policies, so `allowed` can be `True` when a `forbid` was skipped. `allowed` is unchanged. One policy that errors makes the new property `False` for every request on which it errors.
+
 - `is_authorized_tpe(request, policies, entities, schema, verbose=False)` evaluates policies with a principal or resource known only by type. Use `PartialEntities` for partially known entity data and `result.reauthorize(...)` to check a concrete request. Cedar's `tpe` feature is experimental and may change in any release. See the [Type-Aware Partial Evaluation Guide](docs/guides/type-aware-partial-evaluation-guide.md) ([#109](https://github.com/k9securityio/cedar-py/pull/109)). Thanks [@h0rv](https://github.com/h0rv)!
 
 - `cedarpy.pst.VariadicOp` represents an `isInRange` call with two or more ranges, such as `context.ip.isInRange(ip("10.0.0.0/8"), ip("192.168.0.0/16"))`. Its `rights` field holds the ranges and must not be empty. The engine stabilized this form in 4.15. Before this release `policies_to_pst` raised `ValueError` for it. A call with a single range is still a `BinaryOp` with `op="is_in_range"` ([#128](https://github.com/k9securityio/cedar-py/issues/128)).
