@@ -157,8 +157,37 @@ class AuthzResult:
 
         Use this property to decide whether to let a request proceed. Do not test for
         ``Decision.Deny``: a result with ``NoDecision`` is not a ``Deny``.
+
+        ``allowed`` keeps Cedar's skip-on-error behavior. Cedar skips a policy that errors
+        during evaluation and decides with the other policies. A skipped ``forbid`` denies
+        nothing, so ``allowed`` can be ``True`` while ``diagnostics.errors`` is not empty.
+        Use ``allowed_without_errors`` to deny in that case. To decide which property suits
+        your application, read
+        https://docs.cedarpolicy.com/auth/authorization.html#request-authorization-discussion
         """
         return Decision.Allow == self.decision
+
+    @property
+    def allowed_without_errors(self) -> bool:
+        """``True`` only when ``decision`` is ``Allow`` and ``diagnostics.errors`` is empty.
+
+        Use this property in place of ``allowed`` when a request must not proceed if any
+        policy errored during evaluation. Cedar skips a policy that errors and decides with
+        the other policies:
+        https://docs.cedarpolicy.com/auth/authorization.html#request-authorization-discussion
+        A skipped ``forbid`` denies nothing, so ``allowed`` can be ``True`` for a request that
+        the ``forbid`` was written to deny.
+
+        The cost is availability. One policy that errors makes this property ``False`` for
+        every request on which it errors. That includes a ``permit``, although skipping a
+        ``permit`` can only reduce access.
+
+        ``validate_policies`` checks policies against a schema and prevents most evaluation
+        errors. It does not prevent all of them: integer overflow and an entity that is
+        missing from ``entities`` are two that remain. See
+        https://docs.cedarpolicy.com/policies/validation.html#validation-benefits-of-schema
+        """
+        return self.allowed and not self.diagnostics.errors
 
     @property
     def correlation_id(self) -> Optional[str]:

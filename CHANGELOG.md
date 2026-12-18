@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [4.12.3] - UNRELEASED
 
+### Added
+
+- `AuthzResult.allowed_without_errors` is `True` only when `decision` is `Allow` and `diagnostics.errors` is empty. Use it in place of `allowed` when a request must not proceed if any policy errored during evaluation. Cedar skips a policy that errors and decides with the other policies, so `allowed` can be `True` when a `forbid` was skipped. `allowed` is unchanged. One policy that errors makes the new property `False` for every request on which it errors.
+
 ### Fixed
 
 - The size of the calling thread's stack no longer changes an authorization decision or a validation result. cedarpy now runs Cedar's parsing, loading, evaluation and rendering with at least 4 MiB of stack. A thread with less runs that work on a temporary 8 MiB stack, which is released when the call returns.
