@@ -18,14 +18,14 @@ fn maybe_detach<T: Send>(py: Python<'_>, release_gil: bool, f: impl FnOnce() -> 
     if release_gil { py.detach(f) } else { f() }
 }
 
-/// Stack that must remain on the calling thread for engine work to run there.
-/// With less, `on_guarded_stack` runs the work on a new stack of
-/// `GUARDED_STACK_SIZE` bytes.
+/// Free stack, in bytes, that the calling thread needs for engine work to run
+/// on it. When a thread has less, `on_guarded_stack` runs the work on a new
+/// stack of `GUARDED_STACK_SIZE` bytes.
 ///
 /// Parsing a policy nested 125 levels deep needs about 1.6 MiB on macOS arm64
-/// with cedar 4.12, so 4 MiB leaves more than 2x.
-/// `tests/unit/test_small_stack.py` runs every expression form at that depth
-/// just above this size and fails if it no longer fits.
+/// with cedar 4.12. 4 MiB is more than twice that.
+/// `tests/unit/test_small_stack.py` parses every expression form at that depth
+/// on a thread just above 4 MiB, and fails if one no longer fits.
 const GUARDED_STACK_RED_ZONE: usize = 4 * 1024 * 1024;
 
 /// Size of the stack `on_guarded_stack` allocates when the calling thread has
@@ -34,26 +34,29 @@ const GUARDED_STACK_RED_ZONE: usize = 4 * 1024 * 1024;
 /// not committed, and released when the call returns.
 const GUARDED_STACK_SIZE: usize = 8 * 1024 * 1024;
 
-/// Run `f` with at least `GUARDED_STACK_RED_ZONE` bytes of stack, on the
-/// calling thread.
+/// Run `f` on the calling thread with at least `GUARDED_STACK_RED_ZONE` bytes
+/// of stack.
 ///
-/// Engine parsing, loading, evaluation and rendering recurse with the depth of
-/// their input, so the outcome must not depend on the caller's stack. When
-/// enough stack remains, `f` runs in place and this costs one comparison.
+/// The engine recurses once per level of its input when it parses, loads,
+/// evaluates and renders. The result of that work must not depend on how much
+/// stack the caller has. When the caller has enough, `f` runs in place and the
+/// only cost is one comparison. Otherwise `f` runs on a new stack of
+/// `GUARDED_STACK_SIZE` bytes.
 ///
-/// Evaluation and typechecking need this even for a trivial policy. The engine
-/// reports a recursion error instead of evaluating when `stacker` sees less
-/// than 100 KiB left, and authorization skips a policy that errors. With musl
-/// libc, `stacker` sees only about 125 KiB for the whole main thread, so the
-/// decision varied from one process to the next (cedar-policy/cedar#1814).
+/// Evaluating or typechecking even a trivial policy needs this guarantee. When
+/// `stacker` measures less than 100 KiB of free stack, the engine does not
+/// evaluate the policy and reports a recursion error. Authorization then skips
+/// that policy. With musl libc, `stacker` measures only about 125 KiB for the
+/// whole main thread, so one request got different decisions in different
+/// processes (cedar-policy/cedar#1814).
 ///
 /// `f` must not touch Python objects. CPython tracks the bounds of each
 /// thread's C stack, and those checks are wrong on a stack it did not create.
 /// Keep conversions that build or read Python objects outside this call.
 ///
-/// A new stack still ends in a guard page: input that recurses past it ends
-/// the process. Cedar 4.12 has no limit on the depth of its input, so a policy
-/// nested thousands of levels deep still does.
+/// The new stack ends in a guard page. Input that recurses past the guard
+/// page ends the process. Cedar 4.12 does not limit the depth of its input, so
+/// a policy nested many hundreds of levels deep can still end the process.
 fn on_guarded_stack<R>(f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(GUARDED_STACK_RED_ZONE, GUARDED_STACK_SIZE, f)
 }
@@ -1697,18 +1700,21 @@ pub enum DecisionSer {
     /// that no decision could be safely reached; for example, errors parsing
     /// the policies.
     Deny,
-    /// No decision was reached, because the engine did not finish evaluating a
-    /// policy. See `is_recursion_limit`.
+    /// No decision was reached, because the engine ran out of stack while it
+    /// evaluated a policy. See `is_recursion_limit`.
     NoDecision,
 }
 
-/// Whether the engine gave up on a policy for lack of stack.
+/// Whether `error` is the engine's `RecursionLimit` error: the engine ran out
+/// of stack while it evaluated a policy.
 ///
-/// Cedar decides without a policy that errors. For an ordinary error, such as a
-/// missing attribute, that is Cedar's defined behavior and cedarpy keeps it.
-/// This error says nothing about the policy or the request: the engine stopped
-/// before it had an answer. Deciding without a skipped `forbid` could allow a
-/// request it denies, so cedarpy reports `NoDecision` instead.
+/// Cedar skips a policy that errors and decides with the other policies. Cedar
+/// defines that behavior, and cedarpy keeps it for every other error, such as
+/// a missing attribute. `RecursionLimit` is different. It describes the
+/// engine's stack, not the policy or the request, and the engine stopped
+/// before it had a result for the policy. If the skipped policy is a `forbid`,
+/// the other policies can allow a request that the `forbid` denies. cedarpy
+/// therefore reports `NoDecision` for this error.
 fn is_recursion_limit(error: &AuthorizationError) -> bool {
     let AuthorizationError::PolicyEvaluationError(e) = error;
     matches!(e.inner(), EvaluationError::RecursionLimit(_))
@@ -2131,8 +2137,8 @@ fn authorize_partial(
             .collect()
     };
     if undecided {
-        // No residuals either: re-evaluating them would decide without the
-        // policy the engine did not finish.
+        // Return no residuals either. A caller who re-evaluates them would get
+        // a decision that skips the policy the engine ran out of stack on.
         return serde_json::to_string(&PartialAuthzResponse {
             decision: None,
             correlation_id,

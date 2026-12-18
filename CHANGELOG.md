@@ -12,8 +12,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- Authorization and validation no longer report `recursion limit reached` for a policy because the calling thread has little stack. Cedar does not evaluate a policy when less than 100 KiB of stack appears to remain, and authorization skips a policy that errors, so the decision could be wrong. This happened on threads created with a small `threading.stack_size()` and on the main thread on Linux with musl libc, such as Alpine ([cedar-policy/cedar#1814](https://github.com/cedar-policy/cedar/issues/1814)). cedarpy now parses, loads, evaluates and renders Cedar input with at least 4 MiB of stack, whatever stack the calling thread has. A thread with less runs the work on a temporary 8 MiB stack and releases it when the call returns. This does not limit how deeply a policy may be nested: one nested thousands of levels deep still overflows the stack and ends the process.
-- (Potentially breaking) `is_authorized`, `is_authorized_batch` and `is_authorized_partial` return `NoDecision` when Cedar runs out of stack before it finishes evaluating a policy, with `recursion limit reached` in `diagnostics.errors` and no `diagnostics.reasons`. They previously returned the decision of the remaining policies, which could be `Allow` when the unfinished policy was a `forbid`. This can happen for a condition with roughly 2,000 or more operands, such as a long `&&` chain, even on a thread with a large stack. Other evaluation errors, such as a missing attribute, do not change the decision.
+- The size of the calling thread's stack no longer changes an authorization decision or a validation result. cedarpy now runs Cedar's parsing, loading, evaluation and rendering with at least 4 MiB of stack. A thread with less runs that work on a temporary 8 MiB stack, which is released when the call returns.
+
+  Before this release, the decision could be wrong on a thread with little stack. Cedar does not evaluate a policy when it measures less than 100 KiB of free stack. It reports `recursion limit reached` for that policy, skips it, and decides with the other policies. This affected threads created with a small `threading.stack_size()`, and the main thread on Linux with musl libc, such as Alpine ([cedar-policy/cedar#1814](https://github.com/cedar-policy/cedar/issues/1814)).
+- (Potentially breaking) `is_authorized`, `is_authorized_batch` and `is_authorized_partial` return `NoDecision` when Cedar runs out of stack while it evaluates a policy. `diagnostics.errors` contains `recursion limit reached`, and `diagnostics.reasons` is empty. These functions previously skipped that policy and returned the decision of the other policies, which could be `Allow` when the skipped policy was a `forbid`.
+
+  Cedar can still run out of stack on a very large condition, even on a thread with a large stack. On Linux with an 8 MiB stack, that took about 2,000 operands in a chain such as `a && b && c`, or about 2,000 nested `if` expressions. Every other evaluation error, such as a missing attribute, is handled as before.
+
+### Known issues
+
+- This release does not limit how deeply a policy may be nested. A policy nested many hundreds of levels deep can still overflow the stack and end the process.
 
 ### Changed
 
