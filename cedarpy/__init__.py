@@ -266,10 +266,14 @@ def is_authorized(request: dict,
 
     ``decision`` is ``NoDecision``, and ``allowed`` is ``False``, when there is no decision:
 
-    - the policies, request, entities or schema are not valid; or
+    - the policies, request, entities or schema cannot be parsed; or
+    - a schema is given and the request or entities do not conform to it; or
     - Cedar ran out of stack while it evaluated a policy (``recursion limit reached``).
 
     ``diagnostics.errors`` gives the reason.
+
+    ``is_authorized`` does not validate the policies against the schema. Use ``validate_policies``
+    for that.
 
     Any other error while Cedar evaluates a policy does not stop the decision. Cedar skips that
     policy, decides with the others, and lists the error in ``diagnostics.errors``. An example is
