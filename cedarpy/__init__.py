@@ -158,7 +158,7 @@ class AuthzResult:
         Use this property to decide whether to let a request proceed. Do not test for
         ``Decision.Deny``: a result with ``NoDecision`` is not a ``Deny``.
 
-        ``allowed`` keeps Cedar's skip-on-error behavior. Cedar skips a policy that errors
+        ``allowed`` preserves Cedar's skip-on-error behavior. Cedar skips a policy that errors
         during evaluation and decides with the other policies. A skipped ``forbid`` denies
         nothing, so ``allowed`` can be ``True`` while ``diagnostics.errors`` is not empty.
         Use ``allowed_without_errors`` to deny in that case. Learn more about Cedar's
