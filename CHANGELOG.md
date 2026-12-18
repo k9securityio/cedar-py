@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `AuthzResult.allowed_without_errors` is `True` only when `decision` is `Allow` and `diagnostics.errors` is empty. Use it in place of `allowed` when a request must not proceed if any policy errored during evaluation. Cedar skips a policy that errors and decides with the other policies, so `allowed` can be `True` when a `forbid` was skipped. `allowed` is unchanged. One policy that errors makes the new property `False` for every request on which it errors.
+- `AuthzResult.allowed_without_errors` and `PartialAuthzResult.allowed_without_errors` are `True` only when `decision` is `Allow` and `diagnostics.errors` is empty. Use it in place of `allowed` when a request must not proceed if any policy errored during evaluation. Cedar skips a policy that errors and decides with the other policies, so `allowed` can be `True` when a `forbid` was skipped. `allowed` is unchanged. One policy that errors makes the new property `False` for every request on which it errors.
 
 ### Fixed
 

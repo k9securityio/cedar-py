@@ -500,6 +500,20 @@ class PartialAuthzResult:
         return Decision.Allow == self.decision
 
     @property
+    def allowed_without_errors(self) -> bool:
+        """``True`` only when ``decision`` is ``Allow`` and ``diagnostics.errors`` is empty.
+
+        Use this property in place of ``allowed`` when a request must not proceed if any
+        policy errored during evaluation. See ``AuthzResult.allowed_without_errors`` for the
+        reasons and the cost.
+
+        A partial result with ``NoDecision`` can also list errors. The residual of a policy
+        that errored never applies and no longer reports the error, so keep these errors and
+        check them when you evaluate the residuals.
+        """
+        return self.allowed and not self.diagnostics.errors
+
+    @property
     def correlation_id(self) -> Optional[str]:
         return self._authz_resp.get('correlation_id')
 
