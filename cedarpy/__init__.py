@@ -559,7 +559,9 @@ class PartialAuthzResult:
 
     - Unknowns prevent a decision. ``residuals`` contains simplified policy
       ASTs awaiting further evaluation.
-    - The input is not valid. ``residuals`` is empty.
+    - The policies, request, entities or schema cannot be parsed, or a schema
+      is given and the request or entities do not conform to it. ``residuals``
+      is empty.
     - Cedar ran out of stack while it evaluated a policy
       (``recursion limit reached``). ``residuals`` is empty.
 
