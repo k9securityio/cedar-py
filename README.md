@@ -75,9 +75,19 @@ The [`AuthzResult`](cedarpy/__init__.py) class also provides diagnostics and met
 
 See the [unit tests](tests/unit) for more examples of use and expected behavior.
 
-A result with any decision can list errors in `authz_result.diagnostics.errors`. Cedar skips a policy that errors while Cedar evaluates it, and decides with the other policies (see [Why does Cedar ignore policies that error?](https://cedarland.blog/design/why-ignore-errors/content.html)). So an `Allow` or a `Deny` can come with errors, and a skipped `forbid` denies nothing. To deny whenever a policy errors, require `authz_result.allowed` and an empty `diagnostics.errors`. A `NoDecision` result always lists the error that prevented a decision.
+Any result may record errors in `authz_result.diagnostics.errors`, regardless of the result's decision value (`Allow` / `Deny` / `NoDecision`).
 
-The tests check the errors for each decision:
+* `Allow` or `Deny`: Cedar skipped each policy that raised an error during evaluation, and decided with the remaining policies. A skipped `forbid` policy denies nothing, so Cedar can allow a request that the policy was written to deny.
+* `NoDecision`: Cedar made no decision. The errors say why.
+
+Cedar skips a policy that errors by design: see [Why does Cedar ignore policies that error?](https://cedarland.blog/design/why-ignore-errors/content.html) If your application must deny a request when any policy errors, check both values:
+
+```python
+if authz_result.allowed and not authz_result.diagnostics.errors:
+    ...  # let the request proceed
+```
+
+See these tests for examples of checking the errors for each decision:
 
 * `Allow`: [`test_an_ordinary_error_does_not_change_the_decision`](tests/unit/test_small_stack.py)
 * `Deny`: [`test_authorize_basic_DENY`](tests/unit/test_authorize.py)
