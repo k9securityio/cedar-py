@@ -75,6 +75,24 @@ The [`AuthzResult`](cedarpy/__init__.py) class also provides diagnostics and met
 
 See the [unit tests](tests/unit) for more examples of use and expected behavior.
 
+Any result may record errors in `authz_result.diagnostics.errors`, regardless of the result's decision value (`Allow` / `Deny` / `NoDecision`).
+
+* `Allow` or `Deny`: Cedar skipped each policy that raised an error during evaluation, and decided with the remaining policies. A skipped `forbid` policy denies nothing, so Cedar can allow a request that the policy was written to deny.
+* `NoDecision`: Cedar made no decision. The errors say why.
+
+Cedar skips a policy that errors by design: see [Why does Cedar ignore policies that error?](https://cedarland.blog/design/why-ignore-errors/content.html) If your application must deny a request when any policy errors, check both values:
+
+```python
+if authz_result.allowed and not authz_result.diagnostics.errors:
+    ...  # let the request proceed
+```
+
+See these tests for examples of checking the errors for each decision:
+
+* `Allow`: [`test_an_ordinary_error_does_not_change_the_decision`](tests/unit/test_parse_limits.py)
+* `Deny`: [`test_authorize_basic_DENY`](tests/unit/test_authorize.py)
+* `NoDecision`: [`test_is_authorized_with_a_request_that_errors`](tests/unit/test_authorize.py)
+
 ### Authorize a batch of requests
 
 You can also authorize a batch of requests with the `is_authorized_batch` function.  `is_authorized_batch` accepts a list of requests to evaluate against shared policies, entities, and schema.
