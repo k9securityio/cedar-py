@@ -73,6 +73,11 @@ assert authz_result['allowed']
 ```
 The [`AuthzResult`](cedarpy/__init__.py) class also provides diagnostics and metrics for the access evaluation request. 
 
+You can use `cedarpy.pst.EntityUid` for any concrete principal, action, or resource,
+including in batch requests, both partial evaluation APIs, and `result.reauthorize`.
+For example, `pst.EntityUid(pst.EntityType("User", ("App",)), user_id)` identifies
+an `App::User`. Pass `user_id` without adding Cedar quotes or escapes.
+
 See the [unit tests](tests/unit) for more examples of use and expected behavior.
 
 ### Authorize a batch of requests
