@@ -25,7 +25,7 @@ Beginning with v4.1.0, `cedarpy`'s version number indicates the Cedar Policy eng
 <table>
 <thead><tr><th>Operating System</th><th>Processor Architectures</th><th>Python</th></tr></thead>
 <tbody>
-    <tr><td>Linux</td><td>x86_64, aarch64</td><td>3.10 - 3.14</td></tr>
+    <tr><td>Linux (glibc)</td><td>x86_64, aarch64</td><td>3.10 - 3.14</td></tr>
     <tr><td>Mac</td><td>x86_64, aarch64</td><td>3.11 - 3.14</td></tr>
     <tr><td>Windows</td><td>x86_64</td><td>3.10 - 3.14</td></tr>
 </tbody>
@@ -74,6 +74,26 @@ assert authz_result['allowed']
 The [`AuthzResult`](cedarpy/__init__.py) class also provides diagnostics and metrics for the access evaluation request. 
 
 See the [unit tests](tests/unit) for more examples of use and expected behavior.
+
+Any result may record errors in `authz_result.diagnostics.errors`, regardless of the result's decision value (`Allow` / `Deny` / `NoDecision`).
+
+* `Allow` or `Deny`: Cedar skipped each policy that raised an error during evaluation, and decided with the remaining policies. A skipped `forbid` policy denies nothing, so Cedar can allow a request that the policy was written to deny.
+* `NoDecision`: Cedar made no decision. The errors say why.
+
+Cedar skips a policy that errors by design: see [Why does Cedar ignore policies that error?](https://cedarland.blog/design/why-ignore-errors/content.html) `authz_result.allowed` preserves that behavior. If your application must deny a request when any policy errors, use `allowed_without_errors`, which is `True` only when the decision is `Allow` and `diagnostics.errors` is empty:
+
+```python
+if authz_result.allowed_without_errors:
+    ...  # let the request proceed
+```
+
+The tradeoff is that one policy that errors denies every request on which it errors.
+
+See these tests for examples of checking the errors for each decision:
+
+* `Allow`: [`test_an_ordinary_error_does_not_change_the_decision`](tests/unit/test_parse_limits.py)
+* `Deny`: [`test_authorize_basic_DENY`](tests/unit/test_authorize.py)
+* `NoDecision`: [`test_is_authorized_with_a_request_that_errors`](tests/unit/test_authorize.py)
 
 ### Authorize a batch of requests
 

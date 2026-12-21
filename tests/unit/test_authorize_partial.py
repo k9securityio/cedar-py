@@ -1107,3 +1107,52 @@ def test_progressive_combined():
     assert r3.diagnostics.nontrivial_residuals == []
     assert r3.diagnostics.unknown_entities == []
     assert r3.residuals == {"policy0": RESIDUAL_PERMIT_TRUE}
+
+
+# `context.missing` does not exist, so evaluating this policy errors
+FORBID_THAT_ERRORS = 'forbid(principal, action, resource) when { context.missing == 1 };'
+
+
+def test_allowed_without_errors_when_allow_has_no_errors():
+    result = is_authorized_partial(
+        request={"principal": 'User::"alice"', "action": 'Action::"view"',
+                 "resource": 'Photo::"p"', "context": {}},
+        policies='permit(principal, action, resource);',
+        entities="[]",
+    )
+    assert result.decision == Decision.Allow
+    assert result.diagnostics.errors == []
+    assert result.allowed
+    assert result.allowed_without_errors
+    assert result['allowed_without_errors']
+
+
+def test_allowed_without_errors_is_false_when_a_forbid_was_skipped():
+    result = is_authorized_partial(
+        request={"principal": 'User::"alice"', "action": 'Action::"view"',
+                 "resource": 'Photo::"p"', "context": {}},
+        policies='permit(principal, action, resource);' + FORBID_THAT_ERRORS,
+        entities="[]",
+    )
+    assert result.decision == Decision.Allow
+    assert len(result.diagnostics.errors) == 1
+    assert result.allowed
+    assert not result.allowed_without_errors
+
+
+def test_residual_of_a_policy_that_errored_no_longer_reports_the_error():
+    # The docstring tells callers to keep the partial result's errors. This is why.
+    result = is_authorized_partial(
+        request={"principal": 'User::"alice"', "action": 'Action::"view"', "context": {}},
+        policies='permit(principal, action, resource) when { resource == Photo::"p" };'
+                 + FORBID_THAT_ERRORS,
+        entities="[]",
+    )
+    assert result.decision == Decision.NoDecision
+    assert len(result.diagnostics.errors) == 1
+    assert not result.allowed
+    assert not result.allowed_without_errors
+    forbid_residual = result.residuals["policy1"]
+    assert forbid_residual["effect"] == "forbid"
+    assert forbid_residual["conditions"] == [{"kind": "when", "body": {"Value": False}}]
+

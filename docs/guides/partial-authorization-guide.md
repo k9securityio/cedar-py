@@ -262,7 +262,10 @@ check `residuals` and `diagnostics.errors` to tell them apart:
 ```python
 if result.decision == Decision.NoDecision:
     if result.diagnostics.errors:
-        # Input problem: invalid policies, malformed entity UID, schema violation, etc.
+        # No decision is possible. Either the policies, request, entities or
+        # schema cannot be parsed, or the request or entities do not conform to
+        # the schema, or Cedar ran out of stack while it evaluated a policy
+        # ("recursion limit reached").
         # residuals is empty ({})
         print(result.diagnostics.errors)
     else:

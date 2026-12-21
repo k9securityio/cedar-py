@@ -1,6 +1,6 @@
 # Input limits
 
-cedarpy limits how deeply a policy may nest, and it runs Cedar's parsers with a guaranteed amount of stack.
+cedarpy limits how deeply a policy may nest, and it runs the Cedar engine with a guaranteed amount of stack.
 A policy deeper than the limit is reported as an ordinary parse error.
 
 Cedar's parsers recurse once per level of nesting.
@@ -120,16 +120,25 @@ The [Policy Syntax Tree Guide](policy-syntax-tree-guide.md) covers the node type
 
 ## The stack guarantee
 
-cedarpy runs Cedar's parsing and loading with at least 4 MiB of stack, whatever stack the calling thread has.
+cedarpy runs Cedar's parsing, loading, evaluation and validation with at least 4 MiB of stack, whatever stack the calling thread has.
+The size of the calling thread's stack does not change the decision.
 
 Parsing a policy at the depth limit needs up to about 2 MiB of stack.
-A thread may have less: `threading.stack_size()` can set a thread's stack as low as 32 KiB. By default macOS gives a worker thread 512 KiB, Windows 1 MiB, and Linux with musl libc 128 KiB.
+A thread may have less: `threading.stack_size()` can set a thread's stack as low as 32 KiB. The default also varies: Windows gives a thread 1 MiB, and some Python builds for musl libc give a worker thread 128 KiB.
 When the calling thread has less than 4 MiB of stack left, cedarpy runs the work on a temporary 8 MiB stack on the same thread and releases it when the call returns.
 When the thread has enough, the work runs in place and the check costs one comparison. This is the usual case on Linux with glibc and in AWS Lambda, where threads have 8 MiB.
 
-The guarantee covers policy parsing, policy formatting, schema parsing, entity loading and the engine's side of PST conversion.
+The guarantee covers policy parsing, policy formatting, schema parsing, entity and context loading, authorization, partial evaluation, validation, the engine's side of PST conversion, and writing policies, entities and schemas out as Cedar text or JSON.
 
-It does not cover the part of PST conversion that builds and reads Python objects, which runs on the calling thread's own stack.
+Evaluation needs the guarantee even for a trivial policy.
+Cedar does not evaluate a policy when it measures less than 100 KiB of free stack. It reports `recursion limit reached` for that policy, skips it, and decides with the other policies.
+On Linux with musl libc, such as Alpine, Cedar measures only about 125 KiB for the whole main thread ([cedar-policy/cedar#1814](https://github.com/cedar-policy/cedar/issues/1814)).
+
+If Cedar still reports `recursion limit reached` for a policy, `is_authorized`, `is_authorized_batch`, `is_authorized_partial` and `TpeAuthzResult.reauthorize` return `NoDecision` with the error in `diagnostics.errors`.
+cedarpy's tests have not found an input that still produces this error: the depth limit bounds how far evaluation of a policy recurses, and the stack guarantee gives it at least 4 MiB.
+`is_authorized_tpe` cannot detect it, because Cedar's type-aware evaluation does not say why a policy errored.
+
+The stack guarantee does not cover the part of PST conversion that builds and reads Python objects, which runs on the calling thread's own stack.
 At the PST limit that part needs up to about 160 KiB (measured on Linux with CPython 3.14).
 Call `policies_to_pst`, `PolicySet.to_pst` and `PolicySet.from_pst` from a thread with at least 256 KiB of stack.
 
@@ -145,6 +154,18 @@ The stack guarantee applies to both. cedarpy's tests load 100 nested record type
 Deeper input overflows the stack. The process ends; no exception is raised.
 On macOS arm64 with cedar-policy 4.15 that happens at about 4,300 nested record types, about 9,900 nested set types, or a parent chain of about 15,000 entities.
 These figures depend on the platform, the engine version and the stack the call has. Do not rely on them as limits.
+
+**A long parent chain can run out of memory before it overflows the stack.** Cedar stores every ancestor of every entity, so memory grows with roughly the square of the chain's length.
+These are the peak memory figures for a process that authorizes one request with a single parent chain (Linux arm64 and x86_64, glibc, CPython 3.13, cedar-policy 4.15):
+
+| Entities in the chain | Peak memory |
+| --- | --- |
+| 1,000 | about 140 MiB |
+| 1,500 | about 270 MiB |
+| 3,000 | about 960 MiB |
+| 4,000 | about 1.7 GiB |
+
+On Linux arm64 with 4 GiB of memory, a chain of 10,000 ended the process: it ran out of memory in one run and overflowed the stack in another.
 
 Accept these inputs only from a source you trust, or bound them before calling cedarpy:
 

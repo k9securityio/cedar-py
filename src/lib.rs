@@ -44,16 +44,16 @@ fn maybe_detach<T: Send>(py: Python<'_>, release_gil: bool, f: impl FnOnce() -> 
 /// cedarpy's own conversion to and from `cedarpy.pst` nodes.
 const MAX_PARSE_DEPTH: usize = 128;
 
-/// Stack that must remain on the calling thread for engine work to run there.
-/// With less, `on_guarded_stack` runs the work on a new stack of
-/// `GUARDED_STACK_SIZE` bytes.
+/// Free stack, in bytes, that the calling thread needs for engine work to run
+/// on it. When a thread has less, `on_guarded_stack` runs the work on a new
+/// stack of `GUARDED_STACK_SIZE` bytes.
 ///
 /// Parsing a policy at `MAX_PARSE_DEPTH` needs about 1.6 MiB on Linux arm64
 /// and x86_64 and about 1.9 MiB on macOS arm64 (nested parentheses, the most
 /// expensive form measured, cost 12 to 14 KiB a level at cedar 4.15). 4 MiB
-/// leaves at least 2x. An engine upgrade can change the cost per level:
+/// is at least twice that. An engine upgrade can change the cost per level.
 /// `tests/unit/test_parse_limits.py` parses every expression form at the limit
-/// just above this size and fails if it no longer fits.
+/// on a thread just above 4 MiB, and fails if one no longer fits.
 const GUARDED_STACK_RED_ZONE: usize = 4 * 1024 * 1024;
 
 /// Size of the stack `on_guarded_stack` allocates when the calling thread has
@@ -62,21 +62,31 @@ const GUARDED_STACK_RED_ZONE: usize = 4 * 1024 * 1024;
 /// not committed, and released when the call returns.
 const GUARDED_STACK_SIZE: usize = 8 * 1024 * 1024;
 
-/// Run `f` with at least `GUARDED_STACK_RED_ZONE` bytes of stack, on the
-/// calling thread.
+/// Run `f` on the calling thread with at least `GUARDED_STACK_RED_ZONE` bytes
+/// of stack.
 ///
-/// Engine parsing and loading recurse with the depth of their input. A caller
-/// may run cedarpy on a thread whose stack is too small even for input within
-/// `MAX_PARSE_DEPTH` (a 128 KiB thread fits 9 levels of parentheses), so the
-/// outcome must not depend on the caller's stack. When enough stack remains,
-/// `f` runs in place and this costs one comparison.
+/// The engine recurses once per level of its input when it parses, loads,
+/// evaluates and renders. A caller may run cedarpy on a thread whose stack is
+/// too small even for input within `MAX_PARSE_DEPTH`: a 128 KiB thread fits 9
+/// levels of parentheses. The result of that work must not depend on how much
+/// stack the caller has. When the caller has enough, `f` runs in place and the
+/// only cost is one comparison. Otherwise `f` runs on a new stack of
+/// `GUARDED_STACK_SIZE` bytes.
+///
+/// Evaluating or typechecking even a trivial policy needs this guarantee. When
+/// `stacker` measures less than 100 KiB of free stack, the engine does not
+/// evaluate the policy and reports a recursion error. Authorization then skips
+/// that policy. With musl libc, `stacker` measures only about 125 KiB for the
+/// whole main thread, so one request got different decisions in different
+/// processes (cedar-policy/cedar#1814).
 ///
 /// `f` must not touch Python objects. CPython tracks the bounds of each
 /// thread's C stack, and those checks are wrong on a stack it did not create.
 /// Keep conversions that build or read Python objects outside this call.
 ///
-/// A new stack still ends in a guard page: input that recurses past it ends
-/// the process. Pair this with a depth bound wherever the engine offers one.
+/// The new stack ends in a guard page. Input that recurses past the guard
+/// page ends the process. Limit the depth of the input as well, wherever the
+/// engine offers a limit.
 fn on_guarded_stack<R>(f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(GUARDED_STACK_RED_ZONE, GUARDED_STACK_SIZE, f)
 }
@@ -154,23 +164,20 @@ fn format_policies(s: String, line_width: usize, indent_width: isize) -> PyResul
 #[pyfunction]
 #[pyo3(signature = (s))]
 fn policies_to_json_str(s: String) -> PyResult<String> {
-    match parse_policy_set(&s) {
-        Ok(p) => match p.to_json() {
-            Ok(v) => match serde_json::to_string(&v) {
-                Ok(s) => Ok(s),
-                Err(e) => Err(pyo3::exceptions::PyValueError::new_err(e.to_string()))
-            },
-            Err(e) => Err(pyo3::exceptions::PyValueError::new_err(e.to_string()))
-        },
-        Err(e) => Err(pyo3::exceptions::PyValueError::new_err(e.to_string())),
-    }
+    // Building the JSON value, writing it and freeing it all recurse.
+    on_guarded_stack(|| {
+        let policies = parse_policy_set(&s).map_err(|e| e.to_string())?;
+        let json = policies.to_json().map_err(|e| e.to_string())?;
+        serde_json::to_string(&json).map_err(|e| e.to_string())
+    })
+    .map_err(pyo3::exceptions::PyValueError::new_err::<String>)
 }
 
 #[pyfunction]
 #[pyo3(signature = (s))]
 fn policies_from_json_str(s: String) -> PyResult<String> {
     match parse_policy_set_json(&s) {
-        Ok(p) => Ok(p.to_string()),
+        Ok(p) => Ok(on_guarded_stack(|| p.to_string())),
         Err(e) => Err(pyo3::exceptions::PyValueError::new_err(error_with_causes(&e))),
     }
 }
@@ -761,7 +768,7 @@ struct TpeState {
 
 impl TpeState {
     fn evaluate(&self) -> PyResult<TpeResponse<'_>> {
-        self.policy_set.tpe(&self.partial_request, &self.partial_entities, &self.schema)
+        on_guarded_stack(|| self.policy_set.tpe(&self.partial_request, &self.partial_entities, &self.schema))
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("tpe evaluation failed: {e}")))
     }
 }
@@ -815,7 +822,7 @@ fn tpe_prepare(
     // `is_authorized_partial`. An explicitly empty context is `{}`.
     let cedar_context = match context {
         Some(ctx_json) => Some(
-            Context::from_json_str(ctx_json, Some((&schema, &action_euid))).map_err(|e| {
+            on_guarded_stack(|| Context::from_json_str(ctx_json, Some((&schema, &action_euid)))).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("failed to parse context: {e}"))
             })?,
         ),
@@ -823,13 +830,15 @@ fn tpe_prepare(
     };
 
     let t_build_request = Instant::now();
-    let partial_request = PartialRequest::new(
-        parse_partial_entity_uid(&partial_euid_from_value(principal, "principal")?, "principal")?,
+    let partial_principal = parse_partial_entity_uid(&partial_euid_from_value(principal, "principal")?, "principal")?;
+    let partial_resource = parse_partial_entity_uid(&partial_euid_from_value(resource, "resource")?, "resource")?;
+    let partial_request = on_guarded_stack(|| PartialRequest::new(
+        partial_principal,
         action_euid,
-        parse_partial_entity_uid(&partial_euid_from_value(resource, "resource")?, "resource")?,
+        partial_resource,
         cedar_context.clone(),
         &schema,
-    )
+    ))
     .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("failed to build partial request: {e}")))?;
     let build_request_duration = t_build_request.elapsed();
 
@@ -921,7 +930,8 @@ fn is_authorized_tpe(
 
     let classes = PstClasses::load(py)?;
     let mut residual_policies = Vec::new();
-    for policy in response.residual_policies() {
+    let residuals: Vec<_> = on_guarded_stack(|| response.residual_policies().into_iter().collect());
+    for policy in residuals {
         let pid = policy.id().to_string();
         let pst_policy = on_guarded_stack(|| policy.to_pst()).map_err(|e| {
             pyo3::exceptions::PyValueError::new_err(format!("residual policy `{pid}` could not be converted to pst: {e}"))
@@ -934,7 +944,7 @@ fn is_authorized_tpe(
     // Every residual, including the concretely true, false, and error ones,
     // as a reusable handle. A caller re-evaluates it with is_authorized once
     // the unknowns are bound.
-    let residual_policy_set = Py::new(py, PyPolicySet { inner: Arc::new(response.policy_set()) })?;
+    let residual_policy_set = Py::new(py, PyPolicySet { inner: Arc::new(on_guarded_stack(|| response.policy_set())) })?;
 
     let metrics = PyDict::new(py);
     metrics.set_item("build_request_duration_micros", build_request_duration.as_micros())?;
@@ -988,7 +998,7 @@ impl TpeState {
         let tpe_duration = t_tpe.elapsed();
 
         let t_reauthorize = Instant::now();
-        let reauthorized = response.reauthorize(&concrete_request, &concrete)
+        let reauthorized = on_guarded_stack(|| response.reauthorize(&concrete_request, &concrete))
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("reauthorization failed: {e}")))?;
         let reauthorize_duration = t_reauthorize.elapsed();
 
@@ -1177,8 +1187,9 @@ impl PyPolicySet {
         // concatenated text would. cedar updates any internal references to the
         // renamed ids. The only error path left is a malformed fragment, caught
         // by `from_str` above; `merge` itself cannot fail here.
-        merged
-            .merge(&added, true)
+        // Merging compares the two policies when their ids collide, which
+        // recurses.
+        on_guarded_stack(|| merged.merge(&added, true))
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         Ok(PyPolicySet { inner: Arc::new(merged) })
     }
@@ -1335,7 +1346,7 @@ impl PyPolicySet {
 
     /// The policy set rendered back to Cedar policy text.
     fn __str__(&self) -> String {
-        self.inner.to_string()
+        on_guarded_stack(|| self.inner.to_string())
     }
 
     fn __repr__(&self) -> String {
@@ -1581,7 +1592,7 @@ impl PyEntities {
         // `Entities` exposes only `write_to_json` (to a writer), not a
         // string/value dump, so render through an in-memory buffer.
         let mut buf: Vec<u8> = Vec::new();
-        match self.inner.write_to_json(&mut buf) {
+        match on_guarded_stack(|| self.inner.write_to_json(&mut buf)) {
             Ok(()) => String::from_utf8_lossy(&buf).into_owned(),
             Err(e) => format!("<unrenderable Entities: {e}>"),
         }
@@ -1687,7 +1698,7 @@ impl PySchema {
     fn __str__(&self) -> String {
         // `to_cedarschema` can fail on JSON-schema constructs with no Cedar
         // syntax spelling; report rather than raise, as `Entities.__str__` does.
-        match self.fragment.to_cedarschema() {
+        match on_guarded_stack(|| self.fragment.to_cedarschema()) {
             Ok(rendered) => rendered,
             Err(e) => format!("<unrenderable Schema: {e}>"),
         }
@@ -1939,7 +1950,13 @@ impl RequestArgs {
         self.get_request_with_default_context(schema, None)
     }
 
+    /// The engine evaluates context values as it loads them, so this runs on
+    /// the guarded stack.
     fn get_request_with_default_context(&self, schema: Option<&Schema>, default_context: Option<&Context>) -> Result<Request> {
+        on_guarded_stack(|| self.build_request(schema, default_context))
+    }
+
+    fn build_request(&self, schema: Option<&Schema>, default_context: Option<&Context>) -> Result<Request> {
         let principal: EntityUid = self.principal.parse("principal")?;
         let action: EntityUid = self.action.parse("action")?;
         let resource: EntityUid = self.resource.parse("resource")?;
@@ -2027,52 +2044,56 @@ fn is_authorized_batch(requests: Vec<Bound<'_, PyDict>>,
     let mut responses_vec: Vec<String> = Vec::new();
 
     // evaluate access one at a time (future work: eval in parallel)
-    for request_args in request_args_vec.iter() {
-        if errs.is_empty() {
-            let ans = execute_authorization_request(&request_args,
-                                                    policy_set,
-                                                    entities,
-                                                    schema_ref,
-                                                    verbose);
-            let response_string: String = match ans {
-                Ok(mut ans) => {
-                    ans.metrics.insert(String::from("parse_policies_duration_micros"),
-                                       t_parse_policies_duration.as_micros());
-                    ans.metrics.insert(String::from("policies_pre_parsed"),
-                                       policies_pre_parsed as u128);
-                    ans.metrics.insert(String::from("parse_schema_duration_micros"),
-                                       t_parse_schema_duration.as_micros());
-                    ans.metrics.insert(String::from("schema_pre_parsed"),
-                                       schema_pre_parsed as u128);
-                    ans.metrics.insert(String::from("load_entities_duration_micros"),
-                                       t_load_entities_duration.as_micros());
-                    ans.metrics.insert(String::from("entities_pre_parsed"),
-                                       entities_pre_parsed as u128);
+    // One guarded stack serves the whole batch. Nothing in the loop touches a
+    // Python object: the requests were read into `RequestArgs` above.
+    on_guarded_stack(|| {
+        for request_args in request_args_vec.iter() {
+            if errs.is_empty() {
+                let ans = execute_authorization_request(&request_args,
+                                                        policy_set,
+                                                        entities,
+                                                        schema_ref,
+                                                        verbose);
+                let response_string: String = match ans {
+                    Ok(mut ans) => {
+                        ans.metrics.insert(String::from("parse_policies_duration_micros"),
+                                           t_parse_policies_duration.as_micros());
+                        ans.metrics.insert(String::from("policies_pre_parsed"),
+                                           policies_pre_parsed as u128);
+                        ans.metrics.insert(String::from("parse_schema_duration_micros"),
+                                           t_parse_schema_duration.as_micros());
+                        ans.metrics.insert(String::from("schema_pre_parsed"),
+                                           schema_pre_parsed as u128);
+                        ans.metrics.insert(String::from("load_entities_duration_micros"),
+                                           t_load_entities_duration.as_micros());
+                        ans.metrics.insert(String::from("entities_pre_parsed"),
+                                           entities_pre_parsed as u128);
 
-                    let to_json_str_result = serde_json::to_string(&ans);
-                    match to_json_str_result {
-                        Ok(json_str) => { json_str }
-                        Err(err) => {
-                            if verbose { println!("{:#}", err); }
-                            make_authz_result_for_errors(&vec![Error::from(err)])
+                        let to_json_str_result = serde_json::to_string(&ans);
+                        match to_json_str_result {
+                            Ok(json_str) => { json_str }
+                            Err(err) => {
+                                if verbose { println!("{:#}", err); }
+                                make_authz_result_for_errors(&vec![Error::from(err)])
+                            }
                         }
                     }
-                }
-                Err(errs) => {
-                    if verbose {
-                        for err in &errs {
-                            println!("{:#}", err);
+                    Err(errs) => {
+                        if verbose {
+                            for err in &errs {
+                                println!("{:#}", err);
+                            }
                         }
+                        make_authz_result_for_errors(&errs)
                     }
-                    make_authz_result_for_errors(&errs)
-                }
-            };
-            responses_vec.push(response_string);
-        } else {
-            responses_vec.push(make_authz_result_for_errors(&errs))
+                };
+                responses_vec.push(response_string);
+            } else {
+                responses_vec.push(make_authz_result_for_errors(&errs))
+            }
+
         }
-
-    }
+    });
 
     Ok(responses_vec)
 }
@@ -2206,6 +2227,24 @@ pub enum DecisionSer {
     /// that no decision could be safely reached; for example, errors parsing
     /// the policies.
     Deny,
+    /// No decision was reached, because the engine ran out of stack while it
+    /// evaluated a policy. See `is_recursion_limit`.
+    NoDecision,
+}
+
+/// Whether `error` is the engine's `RecursionLimit` error: the engine ran out
+/// of stack while it evaluated a policy.
+///
+/// Cedar skips a policy that errors and decides with the other policies. Cedar
+/// defines that behavior, and cedarpy keeps it for every other error, such as
+/// a missing attribute. `RecursionLimit` is different. It describes the
+/// engine's stack, not the policy or the request, and the engine stopped
+/// before it had a result for the policy. If the skipped policy is a `forbid`,
+/// the other policies can allow a request that the `forbid` denies. cedarpy
+/// therefore reports `NoDecision` for this error.
+fn is_recursion_limit(error: &AuthorizationError) -> bool {
+    let AuthorizationError::PolicyEvaluationError(e) = error;
+    matches!(e.inner(), EvaluationError::RecursionLimit(_))
 }
 
 /// Authorization response returned from the `Authorizer`
@@ -2264,7 +2303,9 @@ impl AuthzResponse {
                correlation_id: Option<String>) -> Self {
         let mut reason: HashSet<PolicyId> = HashSet::new();
         let mut id_annotations_by_reason: HashMap<String, String> = HashMap::new();
-        for pid in response.diagnostics().reason() {
+        let undecided = response.diagnostics().errors().any(is_recursion_limit);
+        // Without a decision, no policy contributed to one.
+        for pid in response.diagnostics().reason().filter(|_| !undecided) {
             if let Some(annotation) = lookup_id_annotation(policy_set, pid) {
                 id_annotations_by_reason.insert(pid.to_string(), annotation);
             }
@@ -2272,6 +2313,7 @@ impl AuthzResponse {
         }
         Self {
             decision: match response.decision() {
+                _ if undecided => DecisionSer::NoDecision,
                 Decision::Allow => DecisionSer::Allow,
                 Decision::Deny => DecisionSer::Deny
             },
@@ -2368,11 +2410,11 @@ fn lookup_id_annotation(policy_set: &PolicySet, pid: &PolicyId) -> Option<String
 #[pyfunction]
 #[pyo3(signature = (policies, schema, *, release_gil = false))]
 fn validate_policies(py: Python<'_>, policies: String, schema: SchemaArg, release_gil: bool) -> String {
-    maybe_detach(py, release_gil, || validate(&policies, &schema))
+    maybe_detach(py, release_gil, || on_guarded_stack(|| validate(&policies, &schema)))
 }
 
 /// The body of `validate_policies`. It touches no Python objects, so it can run
-/// with the GIL released.
+/// with the GIL released and on the guarded stack.
 fn validate(policies: &str, schema: &SchemaArg) -> String {
     // Parse policies
     let policy_set = match parse_policy_set(policies) {
@@ -2480,23 +2522,34 @@ fn is_authorized_partial(
     schema: Option<SchemaArg>,
     verbose: Option<bool>,
 ) -> String {
-    let verbose = verbose.unwrap_or(false);
+    on_guarded_stack(|| authorize_partial(&request, &policies, &entities, &schema, verbose.unwrap_or(false)))
+}
+
+/// The body of `is_authorized_partial`. It borrows its arguments, so the
+/// Python handles among them are released by the caller, off the guarded stack.
+fn authorize_partial(
+    request: &HashMap<String, Option<String>>,
+    policies: &PoliciesArg,
+    entities: &EntitiesArg,
+    schema: &Option<SchemaArg>,
+    verbose: bool,
+) -> String {
     let mut errs: Vec<Error> = vec![];
 
-    let policies_pre_parsed = matches!(&policies, PoliciesArg::Handle(_));
+    let policies_pre_parsed = matches!(policies, PoliciesArg::Handle(_));
     let t_parse_policies = Instant::now();
     let mut policy_set_slot: Option<PolicySet> = None;
     let policy_set = policies.resolve(&mut policy_set_slot, &mut errs, verbose);
     let t_parse_policies_duration = t_parse_policies.elapsed();
 
-    let schema_pre_parsed = matches!(&schema, Some(SchemaArg::Handle(_)));
+    let schema_pre_parsed = matches!(schema, Some(SchemaArg::Handle(_)));
     let t_start_schema = Instant::now();
     let mut schema_slot: Option<Schema> = None;
-    let schema_ref = resolve_schema_arg(&schema, &mut schema_slot, &mut errs, verbose);
+    let schema_ref = resolve_schema_arg(schema, &mut schema_slot, &mut errs, verbose);
     let t_parse_schema_duration = t_start_schema.elapsed();
     let schema = schema_ref;
 
-    let entities_pre_parsed = matches!(&entities, EntitiesArg::Handle(_));
+    let entities_pre_parsed = matches!(entities, EntitiesArg::Handle(_));
     let t_load_entities = Instant::now();
     let entities = entities.resolve_partial(schema, &mut errs);
     let t_load_entities_duration = t_load_entities.elapsed();
@@ -2572,6 +2625,17 @@ fn is_authorized_partial(
     let partial_response = authorizer.is_authorized_partial(&cedar_request, policy_set, &entities);
     let authz_duration = t_authz.elapsed();
 
+    let metrics = HashMap::from([
+        (String::from("parse_policies_duration_micros"), t_parse_policies_duration.as_micros()),
+        (String::from("policies_pre_parsed"), policies_pre_parsed as u128),
+        (String::from("parse_schema_duration_micros"), t_parse_schema_duration.as_micros()),
+        (String::from("schema_pre_parsed"), schema_pre_parsed as u128),
+        (String::from("load_entities_duration_micros"), t_load_entities_duration.as_micros()),
+        (String::from("entities_pre_parsed"), entities_pre_parsed as u128),
+        (String::from("build_request_duration_micros"), build_request_duration.as_micros()),
+        (String::from("authz_duration_micros"), authz_duration.as_micros()),
+    ]);
+
     let decision = partial_response.decision().map(|d| match d {
         Decision::Allow => DecisionSer::Allow,
         Decision::Deny => DecisionSer::Deny,
@@ -2581,6 +2645,7 @@ fn is_authorized_partial(
     for policy in partial_response.definitely_satisfied() {
         reason.insert(policy.id().clone());
     }
+    let mut undecided = false;
     let errored_ids: Vec<&PolicyId> = partial_response.definitely_errored().collect();
     let errors: Vec<String> = if errored_ids.is_empty() {
         Vec::new()
@@ -2589,6 +2654,7 @@ fn is_authorized_partial(
         // documented way to recover the per-policy error strings. Safe here
         // because these policies error regardless of how unknowns are bound.
         let concretized = partial_response.clone().concretize();
+        undecided = concretized.diagnostics().errors().any(is_recursion_limit);
         let error_map: HashMap<&PolicyId, String> = concretized.diagnostics().errors()
             .map(|e| {
                 let AuthorizationError::PolicyEvaluationError(pe) = e;
@@ -2600,6 +2666,25 @@ fn is_authorized_partial(
                 .unwrap_or_else(|| format!("error while evaluating policy `{pid}`: unknown error")))
             .collect()
     };
+    if undecided {
+        // Return no residuals either. A caller who re-evaluates them would get
+        // a decision that skips the policy the engine ran out of stack on.
+        return serde_json::to_string(&PartialAuthzResponse {
+            decision: None,
+            correlation_id,
+            diagnostics: PartialDiagnosticsSer {
+                reason: HashSet::new(),
+                id_annotations_by_reason: HashMap::new(),
+                errors,
+                may_be_determining: Vec::new(),
+                must_be_determining: Vec::new(),
+                nontrivial_residuals: Vec::new(),
+                unknown_entities: Vec::new(),
+            },
+            residuals: HashMap::new(),
+            metrics,
+        }).unwrap();
+    }
     let may_be_determining: Vec<String> = partial_response.may_be_determining()
         .map(|p| p.id().to_string()).collect();
     let must_be_determining: Vec<String> = partial_response.must_be_determining()
@@ -2618,17 +2703,6 @@ fn is_authorized_partial(
         }
         residuals.insert(pid_str, policy.to_json().unwrap_or(json!(null)));
     }
-
-    let metrics = HashMap::from([
-        (String::from("parse_policies_duration_micros"), t_parse_policies_duration.as_micros()),
-        (String::from("policies_pre_parsed"), policies_pre_parsed as u128),
-        (String::from("parse_schema_duration_micros"), t_parse_schema_duration.as_micros()),
-        (String::from("schema_pre_parsed"), schema_pre_parsed as u128),
-        (String::from("load_entities_duration_micros"), t_load_entities_duration.as_micros()),
-        (String::from("entities_pre_parsed"), entities_pre_parsed as u128),
-        (String::from("build_request_duration_micros"), build_request_duration.as_micros()),
-        (String::from("authz_duration_micros"), authz_duration.as_micros()),
-    ]);
 
     let response = PartialAuthzResponse {
         decision,

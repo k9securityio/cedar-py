@@ -1,4 +1,4 @@
-"""cedarpy bounds policy nesting depth and the stack it parses on.
+"""cedarpy bounds policy nesting depth and the stack it parses and evaluates on.
 
 Cedar's parser recurses once per level of nesting. Without a bound, input
 nested deeply enough overflows the thread's stack, and a stack overflow ends
@@ -14,8 +14,9 @@ Two limits are involved, and they count differently:
 * The PST limit (100) is enforced by cedarpy when converting to and from
   `cedarpy.pst` nodes. `test_pst.py` pins it.
 
-cedarpy also runs engine parsing with a guaranteed amount of stack, so a policy
-within the limit parses on a thread whose own stack is too small for it.
+cedarpy also runs engine parsing and evaluation with a guaranteed amount of
+stack, so a policy within the limit parses, and gets the same decision, on a
+thread whose own stack is too small for it.
 """
 import itertools
 import os
@@ -344,6 +345,195 @@ class TestPstClauseLimit(unittest.TestCase):
         text = "permit(principal, action, resource) " + "when { true } " * self.MOST_CLAUSES + ";"
         nodes = cedarpy.policies_to_pst(text)
         self.assertEqual(1, len(cedarpy.PolicySet.from_pst(nodes)))
+
+
+class TestEvaluationOnASmallThread(unittest.TestCase):
+    """The decision does not depend on the calling thread's stack.
+
+    The engine reports "recursion limit reached" instead of evaluating when
+    less than 100 KiB of stack remains, and authorization skips a policy that
+    errors. A 128 KiB thread has less than that left by the time it calls
+    cedarpy, so without the stack cedarpy provides even a trivial policy
+    errors there. The main thread on Linux with musl libc looks the same to the
+    engine (cedar-policy/cedar#1814)."""
+
+    RECURSION_LIMIT = "recursion limit"
+
+    def assert_on_every_stack(self, expected: str, body: str):
+        for stack_name, stack_kb in STACKS:
+            with self.subTest(stack=stack_name):
+                self.assertEqual("RESULT " + expected, run_child(body, stack_kb))
+
+    def test_permit(self):
+        self.assert_on_every_stack("Decision.Allow []", """
+            r = cedarpy.is_authorized(REQUEST, 'permit(principal == User::"a", action, resource);', [])
+            return f'{r.decision} {r.diagnostics.errors}'
+        """)
+
+    def test_nested_forbid_is_not_skipped(self):
+        self.assert_on_every_stack("Decision.Deny []", """
+            policies = "permit(principal, action, resource);" + policy("not", 20).replace("permit", "forbid")
+            r = cedarpy.is_authorized(REQUEST, policies, [])
+            return f'{r.decision} {r.diagnostics.errors}'
+        """)
+
+    def test_batch_with_pre_parsed_handles(self):
+        self.assert_on_every_stack("['Decision.Allow', 'Decision.Deny'] []", """
+            policies = cedarpy.PolicySet.from_str("permit(principal, action, resource) when { context.n == 1 };")
+            entities = cedarpy.Entities.from_json_str("[]")
+            rs = cedarpy.is_authorized_batch([{**REQUEST, "context": {"n": n}} for n in (1, 2)], policies, entities)
+            return f'{[str(r.decision) for r in rs]} {[e for r in rs for e in r.diagnostics.errors]}'
+        """)
+
+    def test_nested_context(self):
+        # The engine evaluates context values when it loads them.
+        self.assert_on_every_stack("Decision.Allow []", """
+            value = 1
+            for _ in range(50):
+                value = {"a": value}
+            p = "permit(principal, action, resource) when { context" + ".a" * 50 + " == 1 };"
+            r = cedarpy.is_authorized({**REQUEST, "context": value}, p, [])
+            return f'{r.decision} {r.diagnostics.errors}'
+        """)
+
+    def test_partial_evaluation(self):
+        self.assert_on_every_stack("Decision.Allow []", """
+            r = cedarpy.is_authorized_partial(REQUEST, policy("not", 20), [])
+            return f'{r.decision} {r.diagnostics.errors}'
+        """)
+
+    def test_type_aware_partial_evaluation_and_reauthorization(self):
+        self.assert_on_every_stack("Decision.NoDecision Decision.Allow []", """
+            p = 'permit(principal, action, resource == Doc::"d") when { ' + shapes.SHAPES["not"](20) + " };"
+            partial = cedarpy.is_authorized_tpe(TPE_REQUEST, p, "[]", SCHEMA)
+            r = partial.reauthorize(REQUEST)
+            return f'{partial.decision} {r.decision} {r.diagnostics.errors}'
+        """)
+
+    def test_validation(self):
+        self.assert_on_every_stack("True []", """
+            r = cedarpy.validate_policies(policy("not", 20), SCHEMA)
+            return f'{r.validation_passed} {[e.error for e in r.errors]}'
+        """)
+
+    def test_every_shape_at_the_parse_limit(self):
+        # Some shapes are type errors when evaluated. That is fine here: the
+        # engine must reach a result for the policy, not run out of stack.
+        stacks = STACKS + [("thread_above_red_zone", ABOVE_RED_ZONE_KB)]
+        for shape, (stack_name, stack_kb) in itertools.product(shapes.SHAPES, stacks):
+            with self.subTest(shape=shape, stack=stack_name):
+                out = run_child(f"""
+                    p = policy({shape!r}, shapes.deepest_accepted({shape!r}))
+                    r = cedarpy.is_authorized(REQUEST, p, [])
+                    v = cedarpy.validate_policies(p, SCHEMA)
+                    return f'{{r.decision}} {{r.diagnostics.errors}} {{[e.error for e in v.errors]}}'
+                """, stack_kb)
+                self.assertTrue(out.startswith("RESULT Decision."), out[:300])
+                self.assertNotIn("NoDecision", out)
+                self.assertNotIn(self.RECURSION_LIMIT, out)
+
+    def test_deepest_policy_built_from_pst(self):
+        # `from_pst` does not parse, so the parse limit does not apply. Its own
+        # limits admit the deepest policy the engine can be given.
+        for stack_name, stack_kb in [("small_pst_thread", 256), ("thread_above_red_zone", ABOVE_RED_ZONE_KB)]:
+            with self.subTest(stack=stack_name):
+                out = run_child(f"""
+                    from cedarpy.pst import BoolLit, PolicySet, ScopeAny, Template, UnaryOp, When
+                    expr = BoolLit(True)
+                    for _ in range(98):
+                        expr = UnaryOp("not", expr)
+                    template = Template(id="policy0", effect="permit", principal=ScopeAny(), action=ScopeAny(),
+                                        resource=ScopeAny(), clauses=(When(expr),) * {PARSE_DEPTH_LIMIT - 2}, annotations={{}})
+                    nodes = PolicySet(templates={{}}, static_policies={{"policy0": template}}, template_links=())
+                    r = cedarpy.is_authorized(REQUEST, cedarpy.PolicySet.from_pst(nodes), [])
+                    return f'{{r.decision}} {{r.diagnostics.errors}}'
+                """, stack_kb)
+                self.assertEqual("RESULT Decision.Allow []", out)
+
+    def test_a_forbid_too_long_to_evaluate_never_allows(self):
+        # Without the depth limit the engine runs out of stack on this policy
+        # and skips it, and the permit would decide.
+        for call in ("cedarpy.is_authorized(request, policies, [])",
+                     "cedarpy.is_authorized_batch([request], policies, [])[0]",
+                     "cedarpy.is_authorized_partial(request, policies, [])"):
+            with self.subTest(call=call):
+                out = run_child(f"""
+                    request = {{**REQUEST, "context": {{"n": 1}}}}
+                    policies = ("permit(principal, action, resource);"
+                                "forbid(principal, action, resource) when {{ " + " && ".join(["context.n == 1"] * 4000) + " }};")
+                    r = {call}
+                    return f'{{r.decision}} {{r.allowed}} {{r.diagnostics.reasons}} {{len(r.diagnostics.errors)}}'
+                """)
+                self.assertEqual("RESULT Decision.NoDecision False [] 1", out)
+
+    def test_an_ordinary_error_does_not_change_the_decision(self):
+        # Cedar defines this result: a policy that errors does not apply. Only
+        # running out of stack gives no decision.
+        out = run_child("""
+            policies = ('permit(principal, action, resource);'
+                        'permit(principal, action, resource) when { context.missing == 1 };')
+            full = cedarpy.is_authorized(REQUEST, policies, [])
+            partial = cedarpy.is_authorized_partial(REQUEST, policies, [])
+            return f'{full.decision} {len(full.diagnostics.errors)} {partial.decision} {len(partial.diagnostics.errors)}'
+        """)
+        self.assertEqual("RESULT Decision.Allow 1 Decision.Allow 1", out)
+
+
+
+class TestRenderingOnASmallThread(unittest.TestCase):
+    """Writing a policy at the parse limit out as Cedar text or JSON works on
+    any thread. Rendering recurses like parsing does, and the JSON form nests
+    deeper than the text."""
+
+    def test_policies(self):
+        stacks = STACKS + [("thread_above_red_zone", ABOVE_RED_ZONE_KB)]
+        calls = {
+            "PolicySet_str": "str(cedarpy.PolicySet.from_str(p))",
+            "policies_to_json_str": "cedarpy.policies_to_json_str(p)",
+            "merge_of_equal_policies": "cedarpy.PolicySet.from_str(p).with_added_str(p)",
+        }
+        for shape, (name, call), (stack_name, stack_kb) in itertools.product(("not", "set"), calls.items(), stacks):
+            with self.subTest(shape=shape, call=name, stack=stack_name):
+                out = run_child(f"p = policy({shape!r}, shapes.deepest_accepted({shape!r}))\nreturn len({call})", stack_kb)
+                self.assertTrue(out.startswith("RESULT "), out[:300])
+
+    def test_policies_from_json_str(self):
+        # serde_json's own nesting limit keeps this below the parse limit.
+        for stack_name, stack_kb in STACKS:
+            with self.subTest(stack=stack_name):
+                out = run_child("""
+                    text = cedarpy.policies_to_json_str(policy("not", 40))
+                    return cedarpy.policies_from_json_str(text).count("!")
+                """, stack_kb)
+                self.assertEqual("RESULT 40", out)
+
+    def test_entities_and_schema(self):
+        for stack_name, stack_kb in STACKS:
+            with self.subTest(stack=stack_name):
+                out = run_child("""
+                    value = 1
+                    for _ in range(50):
+                        value = {"a": value}
+                    entities = cedarpy.Entities.from_json_str(json.dumps(
+                        [{"uid": {"type": "User", "id": "a"}, "attrs": {"a": value}, "parents": []}]))
+                    schema = cedarpy.Schema.from_str(shapes.schema_nested_records(100))
+                    return f'{len(json.loads(str(entities)))} {"unrenderable" in str(schema)}'
+                """, stack_kb)
+                self.assertEqual("RESULT 1 False", out)
+
+    def test_type_aware_residuals(self):
+        # Building the residual nodes uses the caller's stack (see
+        # TestPstConversionOnASmallThread), hence the larger small thread.
+        for stack_name, stack_kb in [("main_thread", None), ("small_pst_thread", 256)]:
+            with self.subTest(stack=stack_name):
+                out = run_child("""
+                    schema = SCHEMA.replace("entity Doc;", "entity Doc { b: Bool };")
+                    condition = "!(" * 40 + "resource.b" + ")" * 40
+                    p = "permit(principal, action, resource) when { " + condition + " };"
+                    r = cedarpy.is_authorized_tpe(TPE_REQUEST, p, "[]", schema)
+                    return f'{r.decision} {str(r.residual_policy_set).count("!")}'
+                """, stack_kb)
+                self.assertEqual("RESULT Decision.NoDecision 40", out)
 
 
 class TestSchemaAndEntityLoadingOnASmallThread(unittest.TestCase):
