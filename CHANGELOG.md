@@ -50,6 +50,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
   cedarpy's tests have not found an input that still produces this error. The depth limit bounds how far evaluation of a policy recurses, and the guaranteed stack gives it at least 4 MiB. Every other evaluation error, such as a missing attribute, is handled as before.
 
+## [4.12.3] - 2026-12-21
+
+### Security
+
+- This release fixes [GHSA-rjvf-pcc6-8wmr](https://github.com/k9securityio/cedar-py/security/advisories/GHSA-rjvf-pcc6-8wmr): cedarpy can return `Allow` when a `forbid` policy applies, if the Cedar engine runs low on stack. The two entries under Fixed describe the change. Releases 4.12.2 and earlier are affected. Read the advisory for who is affected and for workarounds.
+
+### Added
+
+- `AuthzResult.allowed_without_errors` and `PartialAuthzResult.allowed_without_errors` are `True` only when `decision` is `Allow` and `diagnostics.errors` is empty. Use it in place of `allowed` when a request must not proceed if any policy errored during evaluation. Cedar skips a policy that errors and decides with the other policies, so `allowed` can be `True` when a `forbid` was skipped. `allowed` is unchanged. One policy that errors makes the new property `False` for every request on which it errors.
+
+### Fixed
+
+- The size of the calling thread's stack no longer changes an authorization decision or a validation result. cedarpy now runs Cedar's parsing, loading, evaluation and rendering with at least 4 MiB of stack. A thread with less runs that work on a temporary 8 MiB stack, which is released when the call returns.
+
+  Before this release, the decision could be wrong on a thread with little stack. In Cedar, evaluating a policy results in a `recursion limit reached` error when the engine measures less than 100 KiB of free stack. Cedar skips a policy that errors and decides with the other policies. This affected threads created with a small `threading.stack_size()`, and the main thread on Linux with musl libc, such as Alpine ([cedar-policy/cedar#1814](https://github.com/cedar-policy/cedar/issues/1814)).
+- (Potentially breaking) `is_authorized`, `is_authorized_batch` and `is_authorized_partial` return `NoDecision` when Cedar runs out of stack while it evaluates a policy. `diagnostics.errors` contains `recursion limit reached`, and `diagnostics.reasons` is empty. These functions previously skipped that policy and returned the decision of the other policies, which could be `Allow` when the skipped policy was a `forbid`.
+
+  Cedar can still run out of stack on a very large condition, even on a thread with a large stack. On Linux with an 8 MiB stack, that took more than about 1,500 operands in a chain such as `a && b && c`, or more than about 1,500 nested `if` expressions. Every other evaluation error, such as a missing attribute, is handled as before.
+
+### Known issues
+
+- This release does not limit how deeply a policy may be nested. A policy nested many hundreds of levels deep can still overflow the stack and end the process.
+
+### Changed
+
+- Wheels are built for a fixed list of Pythons: CPython 3.10 to 3.15 and free-threaded 3.14t and 3.15t on Linux, macOS and Windows, and PyPy 3.11 on Linux.
+- The README lists the Linux packages as glibc only. There are no musl wheels.
+- The embedded `serde_json` is 1.0.157 (was 1.0.151) and `serde` is 1.0.230 (was 1.0.229, which its author yanked).
+
 ## [4.12.2] - 2026-10-14
 
 ### Added
