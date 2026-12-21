@@ -153,7 +153,45 @@ class AuthzResult:
 
     @property
     def allowed(self) -> bool:
+        """``True`` only when ``decision`` is ``Allow``. ``False`` for ``Deny`` and ``NoDecision``.
+
+        Use this property to decide whether to let a request proceed. Do not test for
+        ``Decision.Deny``: a result with ``NoDecision`` is not a ``Deny``.
+
+        ``allowed`` preserves Cedar's skip-on-error behavior. Cedar skips a policy that errors
+        during evaluation and decides with the other policies. A skipped ``forbid`` denies
+        nothing, so ``allowed`` can be ``True`` while ``diagnostics.errors`` is not empty.
+        Use ``allowed_without_errors`` to deny in that case. Learn more about Cedar's
+        skip-on-error behavior and its consequences for application design at:
+        https://docs.cedarpolicy.com/auth/authorization.html#request-authorization-discussion
+        """
         return Decision.Allow == self.decision
+
+    @property
+    def allowed_without_errors(self) -> bool:
+        """``True`` only when ``decision`` is ``Allow`` and ``diagnostics.errors`` is empty.
+
+        Use this property in place of ``allowed`` to deny a request when any policy errored
+        during evaluation.
+
+        Cedar skips a policy that errors and decides with the other policies. A skipped
+        ``forbid`` denies nothing, so ``allowed`` can be ``True`` for a request that the
+        ``forbid`` was written to deny. This property is ``False`` for that request.
+
+        This property denies more requests than ``allowed`` does. When a policy errors for a
+        request, this property is ``False`` for that request, whatever the other policies
+        decide. The policy can be a ``permit``: skipping a ``permit`` never grants access, but
+        its error still makes this property ``False``.
+
+        A policy that passes ``validate_policies`` cannot raise most evaluation errors, if the
+        request and entities conform to the schema. Integer overflow and an entity that is
+        missing from ``entities`` can still raise one.
+
+        Cedar documents both behaviors and how they impact application design:
+        https://docs.cedarpolicy.com/auth/authorization.html#request-authorization-discussion
+        https://docs.cedarpolicy.com/policies/validation.html#validation-benefits-of-schema
+        """
+        return self.allowed and not self.diagnostics.errors
 
     @property
     def correlation_id(self) -> Optional[str]:
@@ -257,7 +295,24 @@ def is_authorized(request: dict,
     re-parsing the schema on every call; see the ``Schema`` class for details.
     :param verbose (optional) boolean determining whether to enable verbose logging output within the library
 
-    :returns an AuthzResult
+    :returns an ``AuthzResult``. Check ``allowed``: it is ``True`` only when ``decision`` is ``Allow``.
+
+    ``decision`` is ``NoDecision``, and ``allowed`` is ``False``, when there is no decision:
+
+    - the policies, request, entities or schema cannot be parsed; or
+    - a schema is given and the request or entities do not conform to it; or
+    - Cedar ran out of stack while it evaluated a policy (``recursion limit reached``).
+
+    ``diagnostics.errors`` gives the reason.
+
+    ``is_authorized`` does not validate the policies against the schema. Use ``validate_policies``
+    for that.
+
+    Any other error while Cedar evaluates a policy does not stop the decision. Cedar skips that
+    policy, decides with the others, and lists the error in ``diagnostics.errors``. An example is
+    a policy that reads a missing attribute. A skipped ``forbid`` denies nothing, so ``allowed``
+    can be ``True`` while ``diagnostics.errors`` is not empty. To deny in that case, also require
+    ``diagnostics.errors`` to be empty.
 
     """
     return is_authorized_batch(requests=[request],
@@ -291,7 +346,8 @@ def is_authorized_batch(requests: List[dict],
     re-parsing the schema on every call; see the ``Schema`` class for details.
     :param verbose (optional) boolean determining whether to enable verbose logging output within the library
 
-    :returns a list of AuthzResults, in same order as the requests
+    :returns a list of ``AuthzResult``, one per request and in the same order. See ``is_authorized``
+    for when a result has ``NoDecision`` and how Cedar handles a policy that errors.
 
     """
     requests_local = []
@@ -412,11 +468,20 @@ class PartialDiagnostics(_DiagnosticsBase):
 class PartialAuthzResult:
     """Result of a partial authorization evaluation.
 
-    When the authorizer can reach a definitive decision despite unknowns,
-    ``decision`` is ``Allow`` or ``Deny``. When unknowns prevent a decision,
-    ``decision`` is ``NoDecision`` and ``residuals`` contains simplified
-    policy ASTs awaiting further evaluation. When input errors occur,
-    ``decision`` is ``NoDecision`` and ``residuals`` is empty.
+    ``decision`` is ``Allow`` or ``Deny`` when the authorizer can decide
+    despite the unknowns.
+
+    ``decision`` is ``NoDecision`` in three cases:
+
+    - Unknowns prevent a decision. ``residuals`` contains simplified policy
+      ASTs awaiting further evaluation.
+    - The policies, request, entities or schema cannot be parsed, or a schema
+      is given and the request or entities do not conform to it. ``residuals``
+      is empty.
+    - Cedar ran out of stack while it evaluated a policy
+      (``recursion limit reached``). ``residuals`` is empty.
+
+    In the last two cases ``diagnostics.errors`` gives the reason.
     """
 
     def __init__(self, authz_resp: dict) -> None:
@@ -432,11 +497,28 @@ class PartialAuthzResult:
 
     @property
     def allowed(self) -> bool:
-        """allowed is ``True`` iff ``decision == Decision.Allow``. Both ``Deny`` and
-        ``NoDecision`` return ``False``; check ``decision`` directly to
-        distinguish a denial from an unknown-blocked partial result.
+        """``True`` only when ``decision`` is ``Allow``. ``False`` for ``Deny`` and ``NoDecision``.
+
+        Check ``decision`` to tell a ``Deny`` from a ``NoDecision``. See the class docstring
+        for the cases that give ``NoDecision``.
         """
         return Decision.Allow == self.decision
+
+    @property
+    def allowed_without_errors(self) -> bool:
+        """``True`` only when ``decision`` is ``Allow`` and ``diagnostics.errors`` is empty.
+
+        Use this property in place of ``allowed`` when a request must not proceed if any
+        policy errored during evaluation. See ``AuthzResult.allowed_without_errors`` for the
+        reasons and the cost.
+
+        A ``NoDecision`` result can also have errors, and they appear only in this result.
+        In ``residuals``, Cedar replaces each policy that errored with a policy whose
+        condition is ``false``. Evaluating the residuals later reports no error for that
+        policy. Check this result's ``diagnostics.errors`` before you rely on that later
+        evaluation.
+        """
+        return self.allowed and not self.diagnostics.errors
 
     @property
     def correlation_id(self) -> Optional[str]:

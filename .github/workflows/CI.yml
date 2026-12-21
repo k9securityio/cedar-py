@@ -18,95 +18,98 @@ on:
 permissions:
   contents: read
 
+# Versions of the tools that build and publish the wheels. maturin-action
+# otherwise installs the newest maturin and Rust at run time, and maturin also
+# runs in the release job, which can publish to PyPI. Bump them by hand, per
+# the cooldown policy in CLAUDE.md ("Version-selection policy").
+env:
+  MATURIN_VERSION: v1.16.0
+  RUST_TOOLCHAIN: 1.100.1
+  # The CPythons every wheel job builds for (Linux adds PyPy). Name them, and
+  # do not use `--find-interpreter`, which builds for whatever the runner or
+  # container image has: the Windows image has no 3.10, so that wheel went
+  # missing. maturin does not need them installed; for one that is not, it uses
+  # its own copy of that Python's build settings. So do not install them with
+  # setup-python either: that downloads and runs unpinned code before the build.
+  WHEEL_PYTHONS: >-
+    python3.10 python3.11 python3.12 python3.13 python3.14 python3.15
+    python3.14t python3.15t
+
 jobs:
   linux:
+    # Keep this name stable: branch protection on `main` requires the checks
+    # by name. Without it GitHub derives the name from every value in the
+    # matrix entry, including the image digest.
+    name: linux (ubuntu-22.04, ${{ matrix.platform.target }})
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       matrix:
         platform:
+          # `container` pins the manylinux build image by digest; the tag is
+          # there for readers, and docker ignores it. These are the images
+          # maturin-action picks for `manylinux: auto`.
           - runner: ubuntu-22.04
             target: x86_64
-          - runner: ubuntu-22.04
+            container: quay.io/pypa/manylinux2014_x86_64:2026.12.08-1@sha256:d9425b1e220438b3cb3b79499c0500945e0c0964b49f005494f6719a8f83bc3c
+          # A native Arm runner, so the wheel is built and tested without
+          # emulation.
+          - runner: ubuntu-22.04-arm
             target: aarch64
+            container: quay.io/pypa/manylinux2014_aarch64:2026.12.08-1@sha256:400d22edcc9d5d35458ad55e37e25ec8a81943923b4b94ff6021d51a61d641a9
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
           submodules: 'true'
           persist-credentials: false
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
-        with:
-          python-version: 3.13
+      # The manylinux images gain interpreters over time: an aarch64 image
+      # added PyPy 3.12 (2026-11), which pyo3 0.29.2 cannot compile for. Add
+      # a new PyPy here deliberately, once pyo3 supports it.
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
+          container: ${{ matrix.platform.container }}
+          args: >-
+            --release --locked --out dist
+            -i ${{ env.WHEEL_PYTHONS }} pypy3.11
           manylinux: auto
       - name: Upload wheels
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: wheels-linux-${{ matrix.platform.target }}
           path: dist
-      - name: unit tests (x86_64)
-        if: ${{ startsWith(matrix.platform.target, 'x86_64') }}
+      # Keep this after the build and upload. For a version the runner lacks,
+      # setup-python downloads and runs an installer and the latest pip, both
+      # unpinned, and they must not run before the wheels are built.
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+        with:
+          # The versions the test step below runs on. The wheels are built
+          # with the interpreters in the manylinux image, not these.
+          python-version: |
+            3.10
+            3.13
+            3.14t
+            3.15
+      - name: unit & integration tests
         shell: bash
-        # disabling the PyPI index on `pip install cedarpy` to ensure we
-        # install cedarpy from the local folder
+        # Test the oldest supported Python, the one the other jobs use, a
+        # free-threaded build, and the newest. Disabling the PyPI index on
+        # `pip install cedarpy` ensures we install cedarpy from the local
+        # folder.
         run: |
           set -e
-          python3 -m venv .venv
-          source .venv/bin/activate
-          pip install cedarpy --no-index --find-links dist --force-reinstall
-          pip install -r requirements.txt -r requirements.dev.txt
-          pytest
-      - name: integration tests (x86_64)
-        if: ${{ startsWith(matrix.platform.target, 'x86_64') }}
-        shell: bash
-        run: |
-          set -e
-          source .venv/bin/activate
-          make integration-tests
-      # Register binfmt handlers with a pinned, battle-tested QEMU before
-      # run-on-arch-action runs its own `tonistiigi/binfmt:latest --install all`
-      # (which cannot replace already-registered handlers, so this pin wins).
-      # Observed 2026-08-28 with :latest (QEMU v10.2.3): ldconfig segfaulted
-      # while apt configured libc-bin inside the emulated aarch64 container,
-      # while an identical run minutes earlier passed. ldconfig (static-PIE)
-      # under qemu-user is a known recurring segfault class; we don't know
-      # when or how often v10.2.3 hits it, so pin a fixed version instead of
-      # tracking :latest. v10.2.1 is the newest tag that isn't the observed-
-      # bad one (it was :latest 2026-02..06); if it also segfaults here, step
-      # back to qemu-v9.2.2.
-      - name: pin qemu for aarch64 emulation
-        if: ${{ startsWith(matrix.platform.target, 'aarch64') }}
-        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8  # v4.2.0
-        with:
-          image: tonistiigi/binfmt:qemu-v10.2.1@sha256:d3b963f787999e6c0219a48dba02978769286ff61a5f4d26245cb6a6e5567ea3
-      - name: unit & integration tests (aarch64)
-        if: ${{ startsWith(matrix.platform.target, 'aarch64') }}
-        uses: uraimo/run-on-arch-action@f9b26e3a1a408d5fd530d20c17b9f3f4428ff8d9  # v3.1.0
-        with:
-          arch: ${{ matrix.platform.target }}
-          distro: ubuntu22.04
-          githubToken: ${{ github.token }}
-          install: |
-            apt-get update
-            apt-get install -y --no-install-recommends python3 python3-pip python3.10-venv
-          run: |
-            set -e
-            python3 -m venv .venv
-            source .venv/bin/activate
-            pip3 install cedarpy --no-index --find-links dist --force-reinstall
+          for version in 3.10 3.13 3.14t 3.15; do
+            echo "===== Python $version ====="
+            "python$version" -m venv ".venv-$version"
+            source ".venv-$version/bin/activate"
+            pip install cedarpy --no-index --find-links dist --force-reinstall
             pip install -r requirements.txt -r requirements.dev.txt
-            echo 'running unit tests'
             pytest
-            echo 'running integration tests'
-            # Run only the hand-written suite. Pointing at the whole
-            # tests/integration dir would also collect the ~60K-case
-            # corpus suite (test_cedar_corpus_tests.py), which is meant
-            # to be opt-in via `make corpus-tests` and is far too slow
-            # under aarch64 emulation.
-            pytest tests/integration/test_cedar_integration_tests.py
+            make integration-tests
+            deactivate
+          done
 
   windows:
     runs-on: ${{ matrix.platform.runner }}
@@ -127,8 +130,10 @@ jobs:
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
+          args: --release --locked --out dist -i ${{ env.WHEEL_PYTHONS }}
       - name: Upload wheels
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
@@ -152,7 +157,7 @@ jobs:
     strategy:
       matrix:
         platform:
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64
           - runner: macos-15-intel
             target: x86_64
@@ -167,8 +172,10 @@ jobs:
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
+          args: --release --locked --out dist -i ${{ env.WHEEL_PYTHONS }}
       - name: Upload wheels
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
@@ -194,6 +201,7 @@ jobs:
       - name: Build sdist
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
           command: sdist
           args: --out dist
       - name: Upload sdist
@@ -229,8 +237,41 @@ jobs:
         if: ${{ startsWith(github.ref, 'refs/tags/') }}
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
           command: upload
           args: --non-interactive --skip-existing wheels-*/*
+
+  # Supply-chain guardrail: cargo-deny fails when Cargo.lock holds a yanked
+  # version or a crate from anywhere but crates.io. A crate with a known
+  # advisory only warns, because most are not reachable through cedarpy; the
+  # warning is shown on the run. deny.toml holds the rules. The binary is
+  # downloaded and checked against a pinned hash, so this adds no third-party
+  # action.
+  cargo-deny:
+    name: Check Rust dependencies (cargo-deny)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Check advisories and sources
+        env:
+          CARGO_DENY_VERSION: 0.22.3
+          CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          set -euo pipefail
+          name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          cd "$RUNNER_TEMP"
+          curl -sSfLO "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${name}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  ${name}.tar.gz" | sha256sum --check
+          tar xzf "${name}.tar.gz"
+          cd "$GITHUB_WORKSPACE"
+          status=0
+          make cargo-deny CARGO_DENY="$RUNNER_TEMP/${name}/cargo-deny" 2>&1 | tee "$RUNNER_TEMP/deny.log" || status=$?
+          sed -n 's/^warning\[\([a-z-]*\)\]: /::warning title=cargo-deny \1::/p' "$RUNNER_TEMP/deny.log"
+          exit "$status"
 
   # Supply-chain guardrail: zizmor audits the workflows for unpinned
   # actions, script injection, dangerous triggers, and over-broad

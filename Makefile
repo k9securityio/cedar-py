@@ -1,3 +1,7 @@
+# Recipes use bash features (`source`). Without this, make runs them with
+# /bin/sh, which is dash on Ubuntu, and `make venv-dev` fails there.
+SHELL := /bin/bash
+
 VCS_REF := $(shell git rev-parse --short HEAD)
 
 .PHONY: venv-dev
@@ -23,6 +27,13 @@ quick:
 	set -e ;\
 	maturin develop ;\
 	pytest
+
+# Needs cargo-deny on the PATH, or CARGO_DENY set to its path. Yanked versions
+# and crates from outside crates.io fail; advisories only warn (see deny.toml).
+CARGO_DENY ?= cargo-deny
+.PHONY: cargo-deny
+cargo-deny:
+	$(CARGO_DENY) --locked check -W vulnerability -W unmaintained -W unsound -W notice advisories sources
 
 submodule-cedar-integration-tests: third_party/cedar-integration-tests/
 	git submodule update --init --recursive

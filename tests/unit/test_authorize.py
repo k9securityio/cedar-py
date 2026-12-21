@@ -1112,3 +1112,73 @@ class AuthorizeTestCase(unittest.TestCase):
         result = is_authorized(request, policies, entities)
         self.assertEqual(Decision.Allow, result.decision)
 
+
+class AllowedWithoutErrorsTestCase(unittest.TestCase):
+    """``allowed`` keeps Cedar's skip-on-error behavior; ``allowed_without_errors``
+    is also ``False`` when any policy errored."""
+
+    request = {
+        "principal": 'User::"alice"',
+        "action": 'Action::"read"',
+        "resource": 'File::"doc1"',
+        "context": {}
+    }
+    permit_all = 'permit(principal, action, resource);'
+    # `context.missing` does not exist, so evaluating this condition errors
+    errors_when_evaluated = ' when { context.missing == 1 };'
+
+    def test_allow_with_no_errors(self):
+        result = is_authorized(self.request, self.permit_all, [])
+
+        self.assertEqual(Decision.Allow, result.decision)
+        self.assertEqual([], result.diagnostics.errors)
+        self.assertTrue(result.allowed)
+        self.assertTrue(result.allowed_without_errors)
+        self.assertTrue(result['allowed_without_errors'])
+
+    def test_allow_with_a_skipped_forbid(self):
+        policies = self.permit_all + 'forbid(principal, action, resource)' + self.errors_when_evaluated
+        result = is_authorized(self.request, policies, [])
+
+        self.assertEqual(Decision.Allow, result.decision)
+        self.assertEqual(1, len(result.diagnostics.errors))
+        self.assertTrue(result.allowed)
+        self.assertFalse(result.allowed_without_errors)
+
+    def test_allow_with_a_skipped_permit(self):
+        policies = self.permit_all + 'permit(principal, action, resource)' + self.errors_when_evaluated
+        result = is_authorized(self.request, policies, [])
+
+        self.assertEqual(Decision.Allow, result.decision)
+        self.assertEqual(1, len(result.diagnostics.errors))
+        self.assertTrue(result.allowed)
+        self.assertFalse(result.allowed_without_errors)
+
+    def test_deny(self):
+        with_errors = is_authorized(self.request,
+                                    'permit(principal, action, resource)' + self.errors_when_evaluated, [])
+        without_errors = is_authorized(self.request, 'forbid(principal, action, resource);', [])
+
+        for result, expect_errors in ((with_errors, 1), (without_errors, 0)):
+            self.assertEqual(Decision.Deny, result.decision)
+            self.assertEqual(expect_errors, len(result.diagnostics.errors))
+            self.assertFalse(result.allowed)
+            self.assertFalse(result.allowed_without_errors)
+
+    def test_no_decision(self):
+        result = is_authorized(self.request, 'permit(principal, action resource);', [])
+
+        self.assertEqual(Decision.NoDecision, result.decision)
+        self.assertEqual(1, len(result.diagnostics.errors))
+        self.assertFalse(result.allowed)
+        self.assertFalse(result.allowed_without_errors)
+
+    def test_batch(self):
+        policies = self.permit_all + 'forbid(principal, action, resource)' + self.errors_when_evaluated
+        with_error, without_error = is_authorized_batch(
+            [self.request, dict(self.request, context={"missing": 2})], policies, [])
+
+        self.assertTrue(with_error.allowed)
+        self.assertFalse(with_error.allowed_without_errors)
+        self.assertTrue(without_error.allowed)
+        self.assertTrue(without_error.allowed_without_errors)
